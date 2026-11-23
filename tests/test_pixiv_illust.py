@@ -336,7 +336,7 @@ class TestFactory:
 # ─── pixivlist 分页 ────────────────────────────────────────
 
 class TestPixivListPagination:
-    """pixivlist 每页 20 个，按添加顺序（id 升序）"""
+    """pixivlist 每页 50 个，按添加顺序（id 升序）"""
 
     @staticmethod
     def _targets(n: int):
@@ -355,38 +355,38 @@ class TestPixivListPagination:
     def test_first_page(self):
         from plugins.admin.commands import paginate_pixiv
 
-        info = paginate_pixiv(self._targets(45), 1)
+        info = paginate_pixiv(self._targets(120), 1)
         assert info["ok"] is True
         assert info["pages"] == 3
-        assert (info["start"], info["end"]) == (1, 20)
-        assert len(info["items"]) == 20
+        assert (info["start"], info["end"]) == (1, 50)
+        assert len(info["items"]) == 50
         assert info["items"][0]["target_id"] == "1000"
 
     def test_last_page_partial(self):
         from plugins.admin.commands import paginate_pixiv
 
-        info = paginate_pixiv(self._targets(45), 3)
-        assert (info["start"], info["end"]) == (41, 45)
-        assert len(info["items"]) == 5
-        assert info["items"][-1]["target_id"] == "1044"
+        info = paginate_pixiv(self._targets(120), 3)
+        assert (info["start"], info["end"]) == (101, 120)
+        assert len(info["items"]) == 20
+        assert info["items"][-1]["target_id"] == "1119"
 
     def test_exact_multiple(self):
         from plugins.admin.commands import paginate_pixiv
 
-        info = paginate_pixiv(self._targets(40), 2)
+        info = paginate_pixiv(self._targets(100), 2)
         assert info["pages"] == 2
-        assert info["end"] == 40
-        assert len(info["items"]) == 20
+        assert (info["start"], info["end"]) == (51, 100)
+        assert len(info["items"]) == 50
 
     def test_out_of_range(self):
         from plugins.admin.commands import paginate_pixiv
 
         for bad in (0, 4, 999):
-            info = paginate_pixiv(self._targets(45), bad)
+            info = paginate_pixiv(self._targets(120), bad)
             assert info["ok"] is False
             assert info["empty"] is False
             assert info["pages"] == 3
-            assert info["total"] == 45
+            assert info["total"] == 120
 
     def test_page_size_override(self):
         from plugins.admin.commands import paginate_pixiv
@@ -395,10 +395,10 @@ class TestPixivListPagination:
         assert info["pages"] == 4
         assert len(info["items"]) == 3
 
-    def test_default_page_size_is_20(self):
+    def test_default_page_size_is_50(self):
         from plugins.admin.commands import PIXIV_LIST_PAGE_SIZE
 
-        assert PIXIV_LIST_PAGE_SIZE == 20
+        assert PIXIV_LIST_PAGE_SIZE == 50
 
 
 # ─── 静默同步 / 补推截断 ───────────────────────────────────

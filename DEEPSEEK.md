@@ -662,7 +662,7 @@ B站 30 秒不明显，Pixiv 要等 5 分钟，很容易让人以为没生效（
 
 ```
 list                    → 只显示 B站 + 斗鱼
-pixivlist [页码]         → Pixiv 订阅，每页 20，默认第 1 页
+pixivlist [页码]         → Pixiv 订阅，每页 50，默认第 1 页
 remove <序号>            → 序号来自 list（不含 Pixiv）
 remove pixiv <UID>       → 按 UID 删除（也可用名字模糊匹配）
 ```
@@ -1923,3 +1923,55 @@ TOPUP → GRANT → 不可用=LOW → CRITICAL → LOW
 - `test_low_alerted_once_and_fast_poll` 改名 `test_low_alerted_once_and_still_slow_poll`，
   断言 8.32 报 LOW 之后 `needs_fast_poll()` 是 **False**。
 - 全量：**355 passed, 2 skipped**。
+
+## 31. pixivlist 每页 50 + 重复订阅确认（v2.7.10）
+
+### 31.1 每页 20 → 50
+
+`PIXIV_LIST_PAGE_SIZE = 50`。原来 20 是订阅数只有几十时的保守值，现在实际 100 个左右，
+20/页 要翻 5 页、每次发 5 条合并转发；50/页 把 100 个压成 2 条。
+
+`paginate_pixiv()` 是纯函数，本次只动常量与测试期望值（`tests/test_pixiv_illust.py:338`
+按 120 个 → 3 页、100 个 → 2 页重算）。排序仍是 `id` 升序，分页边界不漂移。
+
+### 31.2 「重复订阅会怎么样」——库层面不可能有第二行
+
+用户问的是：同一个画师被加了两次，会不会推两遍？
+
+答案是**不会，而且不是靠业务代码兜住的**：`monitor_targets` 上有
+`UNIQUE(group_id, platform, target_id)`，`add_target()` 走
+`ON CONFLICT(...) DO UPDATE SET target_name=COALESCE(NULLIF(excluded.target_name,''), monitor_targets.target_name), enabled=1`。
+同群同平台同 ID 再 add 只是一次 UPDATE —— 重新启用、刷新显示名，行数不变。
+
+| 场景 | 结果 |
+|---|---|
+| 同群重复 add | 一行，`enabled=1`，显示名刷新；提示「本来就在订阅里，没有重复添加」 |
+| remove 之后 add | 复用旧行（`remove_target` 是软删除 `enabled=0`），提示「已重新启用之前的订阅」 |
+| 两个群各 add 一次 | 两行（唯一键含 `group_id`，跨群订阅是有意的） |
+| 显示名解析失败传空串 | `COALESCE(NULLIF(...))` 保住旧名字 |
+
+下游也天然去重：`pushed_items` 主键含 `group_id` + 内容 id，`INSERT OR IGNORE`；
+调度任务 id 是 `f"{platform}/{target_id}/{group_id}"` 且 `replace_existing=True`，
+同一个目标无论 add 几次都只有一个轮询任务。
+
+### 31.3 顺手修掉的真实缺陷：UPSERT 之后 `cur.lastrowid` 是错的
+
+`add_target()` 原来返回 `cur.lastrowid`，但 SQLite 的 `ON CONFLICT DO UPDATE`
+**不会**更新 `last_insert_rowid()` —— 它还是本连接上一次 INSERT 的值。
+
+实测：先插 A(rid=1)、再插 B(rid=2)，然后 upsert A → `cur.lastrowid` 是 **2**。
+重复添加一个已存在、且期间插过别的目标时，`update_target_name(rid, ...)`
+会把 **B 的名字改掉**，A 保留旧显示名。这会把数据写坏，不是理论问题。
+
+修法：插入后按唯一键回查一次 id，返回真实行号（查不到返回 0）；同时新增
+`find_target(group_id, platform, target_id)`（**含软删除行**），`handle_add` 用它分三种回话。
+
+`tests/test_target_dedup.py` 锁死：重复 add 只有一行 / 返回自己的 id 而不是上一次的 /
+软删除后重新启用保留旧名 / 空名不覆盖 / 跨群两行。
+
+### 31.4 测试
+
+- `TestPixivListPagination`：默认页大小 50；120 个 → 3 页、尾页 (101,120)；
+  100 个 → 2 页、end=100；越界页码仍报 pages=3、total=120。
+- `tests/test_target_dedup.py` 8 例。
+- 全量：**363 passed, 2 skipped**。

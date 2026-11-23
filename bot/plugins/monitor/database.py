@@ -84,16 +84,42 @@ def set_setting(key: str, value: str):
 
 def add_target(group_id: int, platform: str, target_id: str,
                target_name: Optional[str] = None) -> int:
-    """添加监测目标，返回 id"""
+    """添加监测目标，返回这一行的 id
+
+    重复添加（同群 + 同平台 + 同 ID）不会产生新行 —— 唯一索引
+    ``UNIQUE(group_id, platform, target_id)`` 把它变成一次 UPDATE：
+    重新启用被软删除的行、刷新显示名，所以「重复订阅」在库层面不可能发生。
+
+    ⚠️ 不能直接返回 ``cur.lastrowid``：走 ON CONFLICT DO UPDATE 时
+    SQLite **不会**更新 last_insert_rowid，拿到的是本连接**上一次插入**
+    的 rowid —— 可能是别的目标，跟着去 ``update_target_name()`` 会改错行。
+    所以插入后再按唯一键查一次。
+    """
     conn = get_conn()
-    cur = conn.execute(
+    conn.execute(
         "INSERT INTO monitor_targets (group_id, platform, target_id, target_name, enabled) "
         "VALUES (?, ?, ?, ?, 1) "
-        "ON CONFLICT(group_id, platform, target_id) DO UPDATE SET target_name=excluded.target_name, enabled=1",
+        "ON CONFLICT(group_id, platform, target_id) DO UPDATE SET "
+        "target_name=COALESCE(NULLIF(excluded.target_name, ''), monitor_targets.target_name), "
+        "enabled=1",
         (group_id, platform, target_id, target_name or ""),
     )
     conn.commit()
-    return cur.lastrowid
+    row = conn.execute(
+        "SELECT id FROM monitor_targets WHERE group_id=? AND platform=? AND target_id=?",
+        (group_id, platform, target_id),
+    ).fetchone()
+    return int(row["id"]) if row else 0
+
+
+def find_target(group_id: int, platform: str, target_id: str) -> Optional[dict]:
+    """按 群 + 平台 + 目标 ID 查一行（**包括已被软删除的**），没有返回 None"""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM monitor_targets WHERE group_id=? AND platform=? AND target_id=?",
+        (group_id, platform, target_id),
+    ).fetchone()
+    return dict(row) if row else None
 
 
 def remove_target(target_id: int) -> bool:

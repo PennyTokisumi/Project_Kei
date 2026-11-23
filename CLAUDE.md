@@ -74,7 +74,7 @@ Project_Kei/
 │       ├── bilibili.py    # 共享 headers（注入 Cookie）
 │       ├── db.py          # 全项目唯一 SQLite 连接入口
 │       └── wbi.py         # B站 WBI 签名
-├── tests/                 # pytest（355 个用例）
+├── tests/                 # pytest（363 个用例）
 │   ├── conftest.py        # mock nonebot + 每例独立临时库
 │   ├── test_bilibili_dynamic.py
 │   ├── test_dedup.py
@@ -226,11 +226,32 @@ QQ 拒绝 HTTP 图片，所有图片 URL 经 `_to_https()` 强制转换。
 ### 大规模订阅的列表分页
 `list` 只显示 B站/斗鱼；Pixiv 走独立的 `pixivlist`：
 
-- **每页 20 个**（`PIXIV_LIST_PAGE_SIZE`），默认第 1 页，合并转发，**一页一个节点**
+- **每页 50 个**（`PIXIV_LIST_PAGE_SIZE`），默认第 1 页，合并转发，**一页一个节点**
 - **排序按添加顺序（`id` 升序）** —— 新增订阅只追加到末尾，前面每一页永远稳定。
   按 uid 排序会让新订阅插到中间、后面所有页边界漂移，所以不采用。
 - **序号只用于阅读**，删除一律用 `remove pixiv <UID>`，不会因为编号漂移删错。
 - **`paginate_pixiv()` 是纯函数**，分页逻辑全部可单测。
+- 每页 50 是**单条转发的体积上限**的折中：100 个订阅 = 2 条合并转发，再大就该按画师名首字母拆了。
+
+### 重复订阅：库层面就不可能有第二行
+`monitor_targets` 上有 `UNIQUE(group_id, platform, target_id)`，`add` 走
+`ON CONFLICT(...) DO UPDATE SET target_name=COALESCE(NULLIF(excluded.target_name,''), ...), enabled=1`：
+
+| 情况 | 结果 |
+|---|---|
+| 同群同平台同 ID 再 `add` | UPDATE 旧行：`enabled=1`、刷新显示名，**不新增行** |
+| 被 `remove` 软删除后再 `add` | 复用旧行重新启用（`remove_target` 只 `enabled=0`） |
+| 同一目标另一个群 | 新增一行（唯一键含 `group_id`，跨群订阅是有意的） |
+| 显示名解析失败（传空串） | `COALESCE(NULLIF(...))` 保住旧名字，不会被冲成空 |
+
+推送和调度也天然去重：`pushed_items` 主键含 `group_id` + 内容 id，`INSERT OR IGNORE`；
+`scheduler` 的 `job_id = f"{platform}/{target_id}/{group_id}"` 配 `replace_existing=True`。
+
+⚠️ **`add_target()` 不能返回 `cur.lastrowid`**：走 `ON CONFLICT DO UPDATE` 时
+SQLite 不更新 `last_insert_rowid()`，拿到的是本连接**上一次 INSERT** 的 rowid ——
+可能是别的目标，跟着 `update_target_name()` 会改错行。现在插入后按唯一键回查一次 id。
+`find_target()` 会返回**包括软删除行**的记录，`handle_add` 据此分三种回话
+（新加 / 本来就在订阅里 / 重新启用）。这两点由 `tests/test_target_dedup.py` 锁死。
 
 ⚠️ `list` 与 `remove <序号>` **必须用同一套过滤**（都排除 `pixiv_illust`），
 否则序号错位会删错目标。改任一处都要同步改另一处。
@@ -598,7 +619,7 @@ DeepSeek 账户充值额度增加 ¥100.00，当前余额 ¥133.23。           
 | 4 | `history [N]` | Sensei | 拉群聊历史存 `data/chatlogs/` |
 | 5 | `add <平台> <ID>` | 所有人 | 加监测目标（自动解析显示名） |
 | 5 | `list` | 所有人 | 本群目标列表（**不含 Pixiv**） |
-| 5 | `pixivlist [页码]` | 所有人 | Pixiv 订阅列表，每页 20，默认第 1 页 |
+| 5 | `pixivlist [页码]` | 所有人 | Pixiv 订阅列表，每页 50，默认第 1 页 |
 | 5 | `remove <序号>` | **群主/管理员** | 移除目标（序号来自 `list`） |
 | 5 | `remove pixiv <UID>` | **群主/管理员** | 取消 Pixiv 订阅（UID 或名字） |
 | 5 | `help` | 所有人 | 帮助 |
@@ -669,8 +690,8 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.7.9
-- **测试**：355 passed
+- **版本**：v2.7.10
+- **测试**：363 passed
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：27 条（锁定 9 / 可整理 18）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）

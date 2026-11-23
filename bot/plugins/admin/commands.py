@@ -11,7 +11,7 @@ from nonebot.rule import to_me, startswith
 
 from config import config, VERSION, SENSEI_QQ
 from ..monitor.database import (
-    add_target, remove_target, list_targets,
+    add_target, find_target, remove_target, list_targets,
     get_setting, set_setting, update_target_name,
 )
 from ..monitor.scheduler import reload_targets, SOURCE_FACTORY as _SOURCE_FACTORY
@@ -92,9 +92,13 @@ async def handle_add(event: GroupMessageEvent):
             at_sender=True,
         )
 
+    # 先查一次：重复订阅在库层面不可能发生（UNIQUE 会把它退化成 UPDATE），
+    # 但提示语要说得准 ——「本来就在订阅里」和「新加成功」是两件事
+    existing = find_target(group_id, platform, str(target_id_int))
+
     # 添加
     rid = add_target(group_id, platform, str(target_id_int), "")
-    name_text = str(target_id_int)
+    name_text = (existing or {}).get("target_name") or str(target_id_int)
 
     # 尝试解析显示名（主播名/用户名）
     try:
@@ -108,10 +112,16 @@ async def handle_add(event: GroupMessageEvent):
     except Exception:
         pass
 
-    await add_cmd.send(
-        Message(f"\nSensei，已添加监测目标。[{platform}] {name_text} ({target_id_int})"),
-        at_sender=True,
-    )
+    if existing is None:
+        reply = f"\nSensei，已添加监测目标。[{platform}] {name_text} ({target_id_int})"
+    elif existing.get("enabled") == 1:
+        reply = (f"\nSensei，[{platform}] {name_text} ({target_id_int}) 本来就在订阅里，"
+                 f"没有重复添加。")
+    else:
+        reply = (f"\nSensei，已重新启用之前的订阅。"
+                 f"[{platform}] {name_text} ({target_id_int})")
+
+    await add_cmd.send(Message(reply), at_sender=True)
 
     # 刷新调度器
     await reload_targets()
@@ -162,7 +172,7 @@ async def handle_list(event: GroupMessageEvent):
 
 # ─── Pixiv 订阅列表（分页）────────────────────────────────
 
-PIXIV_LIST_PAGE_SIZE = 20
+PIXIV_LIST_PAGE_SIZE = 50
 
 
 def paginate_pixiv(targets: list[dict], page: int,
@@ -196,7 +206,7 @@ def paginate_pixiv(targets: list[dict], page: int,
 async def handle_pixivlist(event: GroupMessageEvent, bot: Bot):
     """Pixiv 订阅列表，合并转发 + 分页
 
-    不带参数 = 第 1 页；每页 20 个；排序按添加顺序（id 升序）——
+    不带参数 = 第 1 页；每页 50 个；排序按添加顺序（id 升序）——
     这样新增订阅只追加到末尾，前面的页永远稳定。
     """
     group_id = event.group_id
@@ -553,7 +563,7 @@ async def handle_help(event: GroupMessageEvent):
         "kawaii  -  夸一夸Kei",
         "hello ON/OFF  -  开关启动问候",
         "list  -  显示本群监测列表（B站/斗鱼）",
-        "pixivlist [页码]  -  显示本群Pixiv订阅（每页20）",
+        "pixivlist [页码]  -  显示本群Pixiv订阅（每页50）",
         "remove <序号>  -  移除监测目标（群主/管理员）",
         "remove pixiv <UID>  -  取消Pixiv订阅（群主/管理员）",
         "add bilibili_live <房间号>  -  添加B站直播监测",
