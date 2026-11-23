@@ -21,6 +21,9 @@ snowluma/
 # SnowLuma 升级时留下的旧版本备份 / 暂存目录
 snowluma_v*/
 
+# LuckyLilliaBot 解包目录（2026-11 评估 SL 替代方案时解开的，不是项目依赖）
+LLB/
+
 # 下载文件
 downloads/
 
