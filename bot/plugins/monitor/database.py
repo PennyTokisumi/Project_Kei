@@ -55,6 +55,14 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS pixiv_watermarks (
+            group_id    INTEGER NOT NULL,
+            target_id   TEXT NOT NULL,
+            last_pub_ts REAL NOT NULL DEFAULT 0,
+            updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (group_id, target_id)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_balance_ts ON deepseek_balance(created_at);
     """)
     # 迁移：旧表可能无 offline_count 列
@@ -160,6 +168,12 @@ def remove_target(target_id: int) -> bool:
             "WHERE platform=? AND (room_id=? OR room_id LIKE '%:' || ?)",
             (base_platform, row["target_id"], row["target_id"]),
         )
+        # 水位线也要清掉，否则同一个画师以后重新订阅会沿用旧水位线，
+        # 订阅期间发的作品一条都推不出来
+        conn.execute(
+            "DELETE FROM pixiv_watermarks WHERE target_id=?",
+            (row["target_id"],),
+        )
         conn.commit()
 
     return True
@@ -240,6 +254,37 @@ def has_pushed_items(platform: str, target_id: str) -> bool:
 
 
 # ─── 直播状态 ────────────────────────────────────────────────────
+
+
+# ─── Pixiv 水位线 ────────────────────────────────────────────────
+
+
+def get_pixiv_watermark(group_id: int, target_id: str) -> float:
+    """该群在这个画师身上见过的最大作品发布时间（0 表示还没建立基线）"""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT last_pub_ts FROM pixiv_watermarks WHERE group_id=? AND target_id=?",
+        (group_id, target_id),
+    ).fetchone()
+    return float(row["last_pub_ts"]) if row else 0.0
+
+
+def set_pixiv_watermark(group_id: int, target_id: str, pub_ts: float):
+    """推进水位线
+
+    **只增不减** —— profile/top 的返回顺序偶尔会变，拿更旧的数据来覆盖水位线
+    会让已经推过的作品再进一次候选。
+    """
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO pixiv_watermarks (group_id, target_id, last_pub_ts, updated_at) "
+        "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(group_id, target_id) DO UPDATE SET "
+        "last_pub_ts=MAX(pixiv_watermarks.last_pub_ts, excluded.last_pub_ts), "
+        "updated_at=CURRENT_TIMESTAMP",
+        (group_id, target_id, float(pub_ts)),
+    )
+    conn.commit()
 
 
 def get_live_status(room_id: str, platform: str) -> Optional[dict]:

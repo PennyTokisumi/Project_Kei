@@ -403,24 +403,27 @@ class TestPixivListPagination:
 
 # ─── 静默同步 / 补推截断 ───────────────────────────────────
 
-def _make_items(n: int) -> list:
+def _make_items(n: int, *, start_id: int = 2000,
+                newest_ts: int = 1_800_000_000) -> list:
     """构造 n 条 Item，pub_ts 递减（和 fetch 的排序一致：新的在前）"""
     src = make_source()
     items = []
     for i in range(n):
-        work = make_work(id=str(2000 + i), title=f"作品{i}")
+        work = make_work(id=str(start_id + i), title=f"作品{i}")
         item = src._parse_work(work)
-        item.pub_ts = 1_800_000_000 - i * 3600
+        item.pub_ts = newest_ts - i * 3600
         items.append(item)
     return items
 
 
 class TestSyncPolicy:
-    """Pixiv 的同步策略：首次订阅静默，重启补推最多 3 条且合成一条转发"""
+    """Pixiv 同步：首次静默、旧作不重推、停机补推最多 3 条"""
 
     def test_first_subscription_is_silent(self):
-        """新订阅时一条都不推，但全部标记为已推送"""
-        from plugins.monitor.database import has_pushed_items, init_db
+        """新订阅时一条都不推，但全部标记为已推送并建立水位线"""
+        from plugins.monitor.database import (
+            get_pixiv_watermark, has_pushed_items, init_db,
+        )
         from plugins.monitor.scheduler import _sync_pixiv_new_items
 
         init_db()
@@ -432,9 +435,10 @@ class TestSyncPolicy:
 
         assert result == []
         assert has_pushed_items("pixiv", "38297201") is True
+        assert get_pixiv_watermark(795185048, "38297201") == 1_800_000_000
 
     def test_second_poll_pushes_new(self):
-        """已有推送记录后，新作品正常推送"""
+        """水位线之后发布的作品正常推送"""
         from plugins.monitor.database import init_db
         from plugins.monitor.scheduler import _sync_pixiv_new_items
 
@@ -442,10 +446,9 @@ class TestSyncPolicy:
         src = make_source()
         _sync_pixiv_new_items(src, _make_items(5))          # 首次静默
 
-        fresh = _make_items(1)
+        fresh = _make_items(1, start_id=3000, newest_ts=1_800_000_000 + 3600)
         result = _sync_pixiv_new_items(src, fresh)
-        assert len(result) == 1
-        assert result[0].id == fresh[0].id
+        assert [it.id for it in result] == ["3000"]
 
     def test_backlog_truncated_to_limit(self):
         """停机很久后一次冒出很多，只推最新 3 条"""
@@ -454,12 +457,13 @@ class TestSyncPolicy:
 
         init_db()
         src = make_source()
-        _sync_pixiv_new_items(src, _make_items(1))          # 建立推送记录
+        _sync_pixiv_new_items(src, _make_items(1))          # 建立水位线
 
-        result = _sync_pixiv_new_items(src, _make_items(10))
+        result = _sync_pixiv_new_items(
+            src, _make_items(10, start_id=3000, newest_ts=1_800_000_000 + 36000))
         assert len(result) == PIXIV_BACKLOG_LIMIT
         # 保留的是最新的（列表头部）
-        assert [it.id for it in result] == [str(2000 + i) for i in range(PIXIV_BACKLOG_LIMIT)]
+        assert [it.id for it in result] == ["3000", "3001", "3002"]
 
     def test_small_backlog_passes_through(self):
         """不超过上限时全部推送"""
@@ -470,8 +474,70 @@ class TestSyncPolicy:
         src = make_source()
         _sync_pixiv_new_items(src, _make_items(1))
 
-        result = _sync_pixiv_new_items(src, _make_items(2))
+        result = _sync_pixiv_new_items(
+            src, _make_items(2, start_id=3000, newest_ts=1_800_000_000 + 7200))
         assert len(result) == 2
+
+    def test_purged_records_do_not_repush_old_works(self):
+        """去重记录被 cleanup 删光后，旧作品也不能当成新作再推一次
+
+        2026-11-23 事故：``start()`` 每次清掉 30 天前的记录，
+        ``profile/top`` 里多年前的作品重新满足 ``is_new``，
+        重启后一分钟内 7 个画师各推了 3 条旧作。
+        """
+        from plugins.monitor.database import (
+            get_conn, get_pixiv_watermark, init_db,
+        )
+        from plugins.monitor.scheduler import _sync_pixiv_new_items
+
+        init_db()
+        src = make_source()
+        _sync_pixiv_new_items(src, _make_items(3))
+        watermark = get_pixiv_watermark(795185048, "38297201")
+
+        # 模拟 cleanup_old_pushed：把这个目标的去重记录全删掉
+        conn = get_conn()
+        conn.execute(
+            "DELETE FROM pushed_items WHERE platform=? AND target_id=?",
+            ("pixiv", "38297201"),
+        )
+        conn.commit()
+
+        assert _sync_pixiv_new_items(src, _make_items(5)) == []
+        assert get_pixiv_watermark(795185048, "38297201") == watermark
+
+    def test_same_artist_in_another_group_stays_silent(self):
+        """水位线按群存：同一个画师在新群里首次订阅也必须静默"""
+        from plugins.monitor.database import init_db
+        from plugins.monitor.scheduler import _sync_pixiv_new_items
+
+        init_db()
+        _sync_pixiv_new_items(make_source(), _make_items(5))
+
+        other_group = PixivIllust("38297201", 111)
+        assert _sync_pixiv_new_items(other_group, _make_items(5)) == []
+
+
+class TestWatermarkStorage:
+    """水位线本身的行为：只增不减、没记录时为 0"""
+
+    def test_only_advances(self):
+        from plugins.monitor.database import (
+            get_pixiv_watermark, init_db, set_pixiv_watermark,
+        )
+
+        init_db()
+        set_pixiv_watermark(795185048, "38297201", 500.0)
+        set_pixiv_watermark(795185048, "38297201", 100.0)
+
+        assert get_pixiv_watermark(795185048, "38297201") == 500.0
+
+    def test_unknown_target_is_zero(self):
+        from plugins.monitor.database import get_pixiv_watermark, init_db
+
+        init_db()
+
+        assert get_pixiv_watermark(795185048, "123456789") == 0.0
 
 
 # ─── 新目标首次轮询 ────────────────────────────────────────

@@ -74,7 +74,7 @@ Project_Kei/
 │       ├── bilibili.py    # 共享 headers（注入 Cookie）
 │       ├── db.py          # 全项目唯一 SQLite 连接入口
 │       └── wbi.py         # B站 WBI 签名
-├── tests/                 # pytest（363 个用例）
+├── tests/                 # pytest（367 个用例）
 │   ├── conftest.py        # mock nonebot + 每例独立临时库
 │   ├── test_bilibili_dynamic.py
 │   ├── test_dedup.py
@@ -194,8 +194,17 @@ QQ 拒绝 HTTP 图片，所有图片 URL 经 `_to_https()` 强制转换。
   它做了两件关键的事：① 复用同一个 `AsyncClient`（原来每张图 new 一个，白付一次 TLS 握手+建连）；
   ② Pillow 压缩丢进 `asyncio.to_thread`（原先把 CPU 活放在事件循环里，加并发也只快 1.3x）。
   实测 6 张图 **10.2s → 3.3s**。返回值与入参**等长同序**，失败项是 `None`（不能过滤掉，否则图片错位）。
-- **首次订阅静默同步**：`_sync_pixiv_new_items()` 用 `has_pushed_items()` 判断 ——
-  该目标还没有任何推送记录时，把当前所有作品标记为已推送但**一条都不发**。
+- **发布时间水位线（判定新旧只有这一条依据）**：`pixiv_watermarks` 表按
+  `(group_id, target_id)` 存 `last_pub_ts`，只有 `item.pub_ts > 水位线` 才算新作。
+  `profile/top` 返回的**不是近期作品**，而是跨度十几年的作品集合
+  （实测某画师 48 件作品横跨 2024-11 ~ 2026-11），所以**不能**只靠去重记录：
+  `start()` 每次启动都会 `cleanup_old_pushed(days=30)` 删掉 30 天前的记录，
+  被删掉的旧作会重新满足 `is_new`，重启后当成新作推出去 —— 2026-11-23 事故
+  （清理 1981 条后一分钟内 7 个画师各推 3 条旧作）就是这么来的。
+  水位线不随记录清理而消失，重启也不会重推。
+- **首次订阅静默同步**：水位线为 0（首次订阅，或升级前的老库）⇒ 全部作品静默标记、
+  写入水位线、**一条都不发**。按群存，所以同一个画师在新群里首次订阅也是静默的
+  （旧实现用 `has_pushed_items()` 判断，它不分群，会把老作品推到新群）。
 - **重启补推**：和 B站不同，Pixiv 用数据库判断而非启动时间戳，所以停机期间画师更新能补推；
   但最多补 3 条（`PIXIV_BACKLOG_LIMIT`），多出来的静默标记。
   补推内容全部塞进**同一个合并转发**，不会刷屏。
@@ -690,8 +699,8 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.7.10
-- **测试**：363 passed
+- **版本**：v2.7.11
+- **测试**：367 passed
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：27 条（锁定 9 / 可整理 18）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）

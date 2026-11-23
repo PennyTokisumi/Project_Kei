@@ -7,7 +7,8 @@ from nonebot import get_bot, logger as nb_logger
 
 from config import config
 from .database import (
-    cleanup_old_pushed, has_pushed_items, init_db, list_targets, update_target_name,
+    cleanup_old_pushed, get_pixiv_watermark, init_db, list_targets,
+    set_pixiv_watermark, update_target_name,
 )
 from .dedup import dedup
 from .formatter import send_live_notification, send_dynamic_forward, send_pixiv_forward
@@ -93,47 +94,70 @@ def jitter_for(source: SourceBase) -> int:
 
 
 def _sync_pixiv_new_items(source: SourceBase, new_items: list) -> list:
-    """Pixiv 的同步策略（和 B站动态的启动过滤不同）
+    """Pixiv 的同步策略：按「发布时间水位线」判断新旧，而不是只看去重记录
 
-    - **首次订阅**（该目标还没有任何推送记录）→ 全部静默标记，一条都不发，
-      避免一 add 就把画师历史上所有作品刷出来。
-    - **其余情况**（含重启后）→ 最多补推 PIXIV_BACKLOG_LIMIT 条最新的，
-      多出来的静默标记。补推的内容会合并成一条转发，不会刷屏。
+    `profile/top` 返回的**不是近期作品**，而是跨度十几年的作品集合
+    （2026-11-23 实测：某个画师 48 件作品从 2024-11 到 2026-11）。
+    所以不能只依赖 `pushed_items`：
 
-    这里用数据库判断而不是内存标记，所以**重启期间画师更新也能补推**
-    （B站动态用的是启动时间戳，会把停机期间的内容静默吞掉）。
+    `start()` 每次启动都会 `cleanup_old_pushed(days=30)` 删掉 30 天前的去重记录，
+    那些几十年前的作品因此重新满足 `is_new`，被当成新作推出去 ——
+    2026-11-23 事故就是重启清理 1981 条记录后，一分钟内 7 个画师各推了 3 条旧作。
+
+    水位线记的是「该群在这个画师身上见过的最大 createDate」：
+
+    - **首次订阅 / 升级前没有水位线** → 全部静默标记并建立基线，一条都不发。
+    - **有新作品** → 最多补推 ``PIXIV_BACKLOG_LIMIT`` 条最新的，其余静默标记。
+    - 比水位线旧的作品直接跳过，与去重记录是否被清理无关。
+
+    水位线按 `(group_id, target_id)` 存，所以同一个画师在新群里首次订阅
+    也是静默的（`has_pushed_items` 是不分群的，那样会误推）。
     """
-    if not has_pushed_items(source.platform, source.target_id):
+    watermark = get_pixiv_watermark(source.group_id, source.target_id)
+    newest = max((item.pub_ts for item in new_items), default=0)
+
+    def _mark(item) -> None:
+        dedup.mark_pushed(
+            item.platform, item.source_type,
+            item.target_id, item.id,
+            item.title, item.link,
+            group_id=source.group_id,
+        )
+
+    if watermark <= 0:
         for item in new_items:
-            dedup.mark_pushed(
-                item.platform, item.source_type,
-                item.target_id, item.id,
-                item.title, item.link,
-                group_id=source.group_id,
-            )
+            _mark(item)
+        if newest > 0:
+            set_pixiv_watermark(source.group_id, source.target_id, newest)
         nb_logger.info(
-            f"Pixiv 首次订阅静默同步 [{source.target_id}/{source.group_id}] "
+            f"Pixiv 建立水位线 [{source.target_id}/{source.group_id}] "
             f"标记 {len(new_items)} 条，不推送"
         )
         return []
 
-    if len(new_items) > PIXIV_BACKLOG_LIMIT:
+    fresh = [item for item in new_items if item.pub_ts > watermark]
+    stale = len(new_items) - len(fresh)
+
+    if len(fresh) > PIXIV_BACKLOG_LIMIT:
         # fetch() 已按 createDate 倒序，保留最新的几条
-        keep = new_items[:PIXIV_BACKLOG_LIMIT]
-        for item in new_items[PIXIV_BACKLOG_LIMIT:]:
-            dedup.mark_pushed(
-                item.platform, item.source_type,
-                item.target_id, item.id,
-                item.title, item.link,
-                group_id=source.group_id,
-            )
+        keep = fresh[:PIXIV_BACKLOG_LIMIT]
+        for item in fresh[PIXIV_BACKLOG_LIMIT:]:
+            _mark(item)
         nb_logger.info(
             f"Pixiv 补推截断 [{source.target_id}] "
             f"推送最新 {len(keep)} 条，其余静默标记"
         )
-        return keep
+    else:
+        keep = fresh
 
-    return new_items
+    if newest > watermark:
+        set_pixiv_watermark(source.group_id, source.target_id, newest)
+    if stale:
+        nb_logger.debug(
+            f"Pixiv 跳过旧作 [{source.target_id}/{source.group_id}] "
+            f"{stale} 条早于水位线"
+        )
+    return keep
 
 async def poll_source(source: SourceBase):
     """轮询一个监测源：fetch → dedup → format → push"""
