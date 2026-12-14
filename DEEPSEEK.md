@@ -2132,12 +2132,12 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
   - 官方 `ConversationService/GetConversation`（`trust_env=False`）可查存在（404）与 `RUN_STATE_IDLE/RUNNING`，无需直接读 `conversation_summaries.db`；
   - 工具调用轮 `transcript.jsonl` 为 `PLANNER_RESPONSE(tool_calls)` → `GENERIC(工具输出)` → `PLANNER_RESPONSE(最终回复)`，超时可识别 `pending_tools` 提示桌面端审批。
 - **新增客户端**：`bot/plugins/agent/antigravity_gemini.py`（Hub 发现、`ConversationService`、参数数组调用 `agentapi`、`transcript.jsonl` 解析、全局 `Semaphore(1)` 串行、`data/kei_gemini/session.json` 持久化、`reset` 显式重建；绝不记录 CSRF token）。
-- **配置项**（`bot/config.py` / `bot/.env.example`）：`ANTIGRAVITY_PROJECT_ID`（默认 `outside-of-project`）、`ANTIGRAVITY_MODEL`（默认 `gemini-4-hydrogen-medium`）、`ANTIGRAVITY_TITLE`（默认 `Kei × Gemini`）、`ANTIGRAVITY_TIMEOUT`（默认 `300`）。
+- **配置项**（`bot/config.py` / `bot/.env.example`）：`ANTIGRAVITY_SANDBOX_DIR`（默认 `H:\Agent\Project\Project_Kei\Gemini`，自动匹配 Antigravity 已注册 Project 的 `projectId`）、`ANTIGRAVITY_PROJECT_ID`（未注册时回退 `outside-of-project`）、`ANTIGRAVITY_MODEL`（默认 `gemini-4-hydrogen-medium`）、`ANTIGRAVITY_TITLE`（默认 `Kei × Gemini`）、`ANTIGRAVITY_TIMEOUT`（默认 `300`）。
 - **指令与人设**：
-  - `bot/plugins/agent/__init__.py`：`claude_cmd` → `gemini_cmd`（含 `@Kei Gemini reset`），发给 Antigravity 时保留 Kei 口吻并原样附带 `【老师原话】`，`_seed_kei_claude_memory()` → `_seed_kei_gemini_memory()`；
-  - `bot/plugins/llm_chat/persona.py`：移除全部 Claude 设定，改为 Gemini 搭档与 `@Kei Gemini` 联络约束；
+  - `bot/plugins/agent/__init__.py`：`claude_cmd` → `gemini_cmd`（含 `@Kei Gemini reset`），Kei 向 Gemini 转述时保持严肃认真高效并原样附带 `【老师原话】`，向老师汇报时带一点傲娇；`_seed_kei_claude_memory()` → `_seed_kei_gemini_memory()`；
+  - `bot/plugins/llm_chat/persona.py`：移除全部 Claude 设定，改为 Gemini 搭档与 `@Kei Gemini` 联络约束，并明确「大部分情况下认真高效，只有和老师相处时才流露撒娇、傲娇与老妈子式操心」；
   - `bot/plugins/llm_chat/__init__.py`：`COMMAND_PREFIXES` 与 `handle_sensei` 同步替换为 `Gemini`。
-- **生产库记忆清理**：按安全流程在线备份至 `_backup/db_before_claude_memory_removal_20261214_232507.sqlite3` 并归档原文后，删除涉及 Claude 的 3 条旧记忆（`[9]`、`[13]`、`[19]`，34 → 31 条，残留 0 条）。旧 `data/kei_claude/` 保留不动。
-- **测试**：更新 `test_command_bypass.py` / `test_help_lists.py`，新增 `tests/test_antigravity_gemini.py`（23 例）；全量 **397 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
+- **生产库记忆清理**：按安全流程在线备份至 `_backup/db_before_claude_memory_removal_20261214_232507.sqlite3` 并归档原文后，删除涉及 Claude 的 3 条旧记忆（`[9]`、`[13]`、`[19]`，34 → 31 条，残留 0 条）。旧 `data/kei_claude/` 保留不动；`.gitignore` 新增 `Gemini/` 忽略沙箱目录。
+- **测试**：更新 `test_command_bypass.py` / `test_help_lists.py`，新增 `tests/test_antigravity_gemini.py`（27 例）；全量 **401 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
 
 详细设计、POC 记录与验收清单见 [`GEMINI_COMMAND_MIGRATION.md`](GEMINI_COMMAND_MIGRATION.md)。

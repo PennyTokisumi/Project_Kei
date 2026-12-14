@@ -235,7 +235,7 @@ Project_Kei/
 │       ├── admin/             # 群指令
 │       ├── llm_chat/          # 对话 / 记忆 / 人设 / 计价
 │       └── agent/             # Antigravity Gemini 集成 + 定时任务
-├── tests/                     # pytest（397 个用例）
+├── tests/                     # pytest（401 个用例）
 ├── data/                      # 运行时状态（gitignore）
 └── snowluma/                  # 协议框架（gitignore，需自行下载）
 ```

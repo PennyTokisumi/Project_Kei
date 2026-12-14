@@ -75,7 +75,7 @@ Project_Kei/
 │       ├── bilibili.py    # 共享 headers（注入 Cookie）
 │       ├── db.py          # 全项目唯一 SQLite 连接入口
 │       └── wbi.py         # B站 WBI 签名
-├── tests/                 # pytest（397 个用例）
+├── tests/                 # pytest（401 个用例）
 │   ├── conftest.py        # mock nonebot + 每例独立临时库
 │   ├── test_bilibili_dynamic.py
 │   ├── test_dedup.py
@@ -711,7 +711,7 @@ cd bot
 ## 当前状态
 
 - **版本**：v2.7.13
-- **测试**：397 passed（2 skipped）
+- **测试**：401 passed（2 skipped）
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：31 条（锁定 8 / 可整理 23；下次启动会自动 seed 1 条 Gemini 搭档锁定记忆）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）

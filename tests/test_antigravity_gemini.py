@@ -19,6 +19,7 @@ class TestConfigDefaults:
         assert type(config).model_fields["antigravity_project_id"].default == "outside-of-project"
         assert type(config).model_fields["antigravity_title"].default == "Kei × Gemini"
         assert type(config).model_fields["antigravity_timeout"].default == 300
+        assert type(config).model_fields["antigravity_sandbox_dir"].default.endswith("Gemini")
 
 
 class TestPersonaAndSeed:
@@ -332,6 +333,72 @@ class TestAskGeminiOrchestration:
 
         with pytest.raises(ag.GeminiError, match="run_command"):
             await ag.ask_gemini("跑命令")
+
+
+class TestProjectIdResolution:
+    def test_explicit_project_id_wins(self, tmp_path):
+        assert (
+            ag.resolve_project_id(
+                "custom-proj-uuid",
+                r"H:\Agent\Project\Project_Kei\Gemini",
+                projects_dir=tmp_path,
+            )
+            == "custom-proj-uuid"
+        )
+
+    def test_matches_folder_uri_case_insensitively(self, tmp_path):
+        (tmp_path / "other.json").write_text(
+            json.dumps({
+                "id": "other-id",
+                "projectResources": {"resources": [{"folderUri": "file:///h%3A/Agent/Project/Gemini"}]},
+            }),
+            encoding="utf-8",
+        )
+        (tmp_path / "sandbox.json").write_text(
+            json.dumps({
+                "id": "sandbox-id-123",
+                "projectResources": {
+                    "resources": [{"folderUri": "file:///h%3A/Agent/Project/Project_Kei/Gemini"}]
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        resolved = ag.resolve_project_id(
+            "outside-of-project",
+            r"H:\Agent\Project\Project_Kei\Gemini",
+            projects_dir=tmp_path,
+        )
+        assert resolved == "sandbox-id-123"
+
+    def test_matches_git_folder_uri(self, tmp_path):
+        (tmp_path / "gitproj.json").write_text(
+            json.dumps({
+                "id": "git-sandbox-id",
+                "projectResources": {
+                    "resources": [{"gitFolder": {"folderUri": "file:///H:/Agent/Project/Project_Kei/Gemini"}}]
+                },
+            }),
+            encoding="utf-8",
+        )
+        assert (
+            ag.resolve_project_id(
+                "outside-of-project",
+                r"H:\Agent\Project\Project_Kei\Gemini",
+                projects_dir=tmp_path,
+            )
+            == "git-sandbox-id"
+        )
+
+    def test_falls_back_when_sandbox_not_registered(self, tmp_path):
+        assert (
+            ag.resolve_project_id(
+                "outside-of-project",
+                r"H:\Agent\Project\Project_Kei\Gemini",
+                projects_dir=tmp_path,
+            )
+            == "outside-of-project"
+        )
 
 
 class TestAgentGeminiRule:

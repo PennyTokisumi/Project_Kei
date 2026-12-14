@@ -127,9 +127,13 @@ class Config(BaseSettings):
     )
 
     # ─── Antigravity Gemini（@Kei Gemini 指令后端）────────────
+    antigravity_sandbox_dir: str = Field(
+        default=str(Path(__file__).resolve().parent.parent / "Gemini"),
+        description="Antigravity Gemini 专用沙箱目录（自动匹配对应 Antigravity Project）",
+    )
     antigravity_project_id: str = Field(
         default="outside-of-project",
-        description="Antigravity 会话所属项目 ID（建好专用沙箱 Project 后可在此切换）",
+        description="Antigravity 会话所属项目 ID（默认按 sandbox_dir 自动匹配，未注册时回退 outside-of-project）",
     )
     antigravity_model: str = Field(
         default="gemini-4-hydrogen-medium",

@@ -20,6 +20,7 @@ import ctypes
 import json
 import os
 import time
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -88,6 +89,69 @@ def antigravity_dir() -> Path:
 
 def daemon_dir() -> Path:
     return antigravity_dir() / "daemon"
+
+
+def projects_config_dir() -> Path:
+    """Antigravity 已注册项目配置目录（%USERPROFILE%/.gemini/config/projects）"""
+    home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+    return home / ".gemini" / "config" / "projects"
+
+
+def _normalize_fs_path(path_or_uri: str) -> str:
+    """把本地路径或 file:/// URI 归一化为小写绝对路径字符串（跨大小写/斜杠比对）"""
+    raw = (path_or_uri or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(raw)
+        path_part = urllib.parse.unquote(parsed.path)
+        # Windows file:///h%3A/Agent/... -> /h:/Agent/... -> h:/Agent/...
+        if len(path_part) >= 3 and path_part[0] == "/" and path_part[2] == ":":
+            path_part = path_part[1:]
+        raw = path_part
+    return os.path.normcase(os.path.normpath(raw))
+
+
+def resolve_project_id(
+    configured_project_id: str,
+    sandbox_dir: str = "",
+    *,
+    projects_dir: Optional[Path] = None,
+) -> str:
+    """解析创建 Antigravity 会话时要用的 projectId
+
+    规则：
+    1. 若显式配置了具体 projectId（非空、非 ``auto``、非 ``outside-of-project``），直接使用；
+    2. 否则按 ``sandbox_dir`` 在 Antigravity 的 ``projects/*.json`` 中只读匹配对应 Project；
+    3. 还没在 Antigravity UI 中注册为 Project 时，回退 ``outside-of-project``。
+    """
+    explicit = (configured_project_id or "").strip()
+    if explicit and explicit.lower() not in ("auto", "outside-of-project"):
+        return explicit
+
+    target_norm = _normalize_fs_path(sandbox_dir)
+    if target_norm:
+        root = projects_dir if projects_dir is not None else projects_config_dir()
+        if root.exists():
+            for path in sorted(root.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                pid = (data.get("id") or "").strip()
+                if not pid:
+                    continue
+                resources = (data.get("projectResources") or {}).get("resources") or []
+                for res in resources:
+                    if not isinstance(res, dict):
+                        continue
+                    uri = res.get("folderUri") or (res.get("gitFolder") or {}).get("folderUri") or ""
+                    if uri and _normalize_fs_path(uri) == target_norm:
+                        return pid
+
+    return explicit or "outside-of-project"
 
 
 def transcript_path(conversation_id: str) -> Path:
@@ -536,7 +600,10 @@ async def ask_gemini(
             )
 
         title = config.antigravity_title
-        project_id = config.antigravity_project_id
+        project_id = resolve_project_id(
+            config.antigravity_project_id,
+            config.antigravity_sandbox_dir,
+        )
         model = config.antigravity_model
         timeout_sec = max(15, int(config.antigravity_timeout))
 
