@@ -2112,7 +2112,7 @@ UTC 半开区间 `[start, end)`；`get_usage_today()`、`get_usage_yesterday()`�
 
 全量：**374 passed, 2 skipped**。
 
-## 34. v2.7.13 — @Kei Claude → @Kei Gemini（Antigravity 桌面端）
+## 34. v2.8.0 — @Kei Claude → @Kei Gemini（Antigravity 桌面端）
 
 用户决定替换现有的 `@Kei Claude` 指令：命令改名为 `@Kei Gemini`，首次调用时在
 Antigravity 桌面 App 中新建一条与 Gemini 的对话，之后一直复用同一条对话，
