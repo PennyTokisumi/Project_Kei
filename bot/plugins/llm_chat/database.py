@@ -1,8 +1,43 @@
 """LLM Chat 插件 — 数据库管理"""
 
-import time
+from datetime import datetime, timedelta, timezone
 
 from utils.db import get_conn as _get_conn
+
+
+_BEIJING_TZ = timezone(timedelta(hours=8))
+_SQL_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _beijing_now() -> datetime:
+    """当前北京时间（测试可 monkeypatch 此函数固定时间）"""
+    return datetime.now(_BEIJING_TZ)
+
+
+def _beijing_day_utc_bounds(
+    days_ago: int = 0,
+    now_cst: datetime | None = None,
+) -> tuple[str, str]:
+    """返回北京自然日对应的 UTC 半开区间，格式与 SQLite CURRENT_TIMESTAMP 一致。
+
+    SQLite 的 created_at 存的是 UTC；「今日/昨日」必须按北京时间的自然日统计，
+    再换算成 UTC 边界，否则每天 00:00–08:00 会查错日期。
+    """
+    if now_cst is None:
+        now_cst = _beijing_now()
+    elif now_cst.tzinfo is None:
+        now_cst = now_cst.replace(tzinfo=_BEIJING_TZ)
+    else:
+        now_cst = now_cst.astimezone(_BEIJING_TZ)
+
+    day_start = (now_cst - timedelta(days=days_ago)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    day_end = day_start + timedelta(days=1)
+    return (
+        day_start.astimezone(timezone.utc).strftime(_SQL_DATETIME_FORMAT),
+        day_end.astimezone(timezone.utc).strftime(_SQL_DATETIME_FORMAT),
+    )
 
 
 def _ensure_token_usage_cache_columns(conn):
@@ -306,15 +341,15 @@ def log_token_usage(model: str, prompt_tokens: int, completion_tokens: int,
 def get_usage_today() -> dict:
     """查询今日 token 用量汇总"""
     conn = _get_conn()
-    today = time.strftime("%Y-%m-%d")
+    start_utc, end_utc = _beijing_day_utc_bounds()
     row = conn.execute(
         "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
         "COALESCE(SUM(completion_tokens),0) AS c, "
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
         "COALESCE(SUM(cache_miss_tokens),0) AS cm, "
         "COUNT(*) AS n "
-        "FROM llm_token_usage WHERE date(created_at)=?",
-        (today,),
+        "FROM llm_token_usage WHERE created_at >= ? AND created_at < ?",
+        (start_utc, end_utc),
     ).fetchone()
     return {"prompt": row["p"], "completion": row["c"],
             "cache_hit": row["ch"], "cache_miss": row["cm"],
@@ -324,16 +359,15 @@ def get_usage_today() -> dict:
 def get_usage_yesterday() -> dict:
     """查询昨日 token 用量"""
     conn = _get_conn()
-    import datetime
-    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    start_utc, end_utc = _beijing_day_utc_bounds(1)
     row = conn.execute(
         "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
         "COALESCE(SUM(completion_tokens),0) AS c, "
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
         "COALESCE(SUM(cache_miss_tokens),0) AS cm, "
         "COUNT(*) AS n "
-        "FROM llm_token_usage WHERE date(created_at)=?",
-        (yesterday,),
+        "FROM llm_token_usage WHERE created_at >= ? AND created_at < ?",
+        (start_utc, end_utc),
     ).fetchone()
     return {"prompt": row["p"], "completion": row["c"],
             "cache_hit": row["ch"], "cache_miss": row["cm"],
@@ -362,7 +396,7 @@ def get_usage_rows(period: str = "today") -> list:
     为什么不能只查聚合值：DeepSeek 高峰/低谷单价差 2 倍，
     而「今日/昨日/累计」是跨时段的合计，必须拿到每条的 `created_at`
     才能分别判断峰谷。`created_at` 由 SQLite 的 `CURRENT_TIMESTAMP`
-    写入，是 **UTC**。
+    写入，是 **UTC**；日期筛选按北京时间自然日换算成 UTC 半开区间。
 
     period: "today" / "yesterday" / "total"
     """
@@ -370,13 +404,19 @@ def get_usage_rows(period: str = "today") -> list:
     cols = ("prompt_tokens, completion_tokens, "
             "cache_hit_tokens, cache_miss_tokens, created_at")
     if period == "today":
-        sql = f"SELECT {cols} FROM llm_token_usage WHERE date(created_at)=?"
-        args = (time.strftime("%Y-%m-%d"),)
+        start_utc, end_utc = _beijing_day_utc_bounds()
+        sql = (
+            f"SELECT {cols} FROM llm_token_usage "
+            "WHERE created_at >= ? AND created_at < ?"
+        )
+        args = (start_utc, end_utc)
     elif period == "yesterday":
-        import datetime as _dt
-        y = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
-        sql = f"SELECT {cols} FROM llm_token_usage WHERE date(created_at)=?"
-        args = (y,)
+        start_utc, end_utc = _beijing_day_utc_bounds(1)
+        sql = (
+            f"SELECT {cols} FROM llm_token_usage "
+            "WHERE created_at >= ? AND created_at < ?"
+        )
+        args = (start_utc, end_utc)
     else:
         sql = f"SELECT {cols} FROM llm_token_usage"
         args = ()

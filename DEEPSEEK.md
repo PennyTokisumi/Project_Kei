@@ -2045,3 +2045,69 @@ TOPUP → GRANT → 不可用=LOW → CRITICAL → LOW
   少量直通 / **去重记录被删光后旧作不重推（本次事故的回归测试）** / 同画师新群首次订阅静默。
 - `TestWatermarkStorage` 2 例：只增不减、无记录返回 0。
 - 全量：**367 passed, 2 skipped**。
+
+## 33. v2.7.12 — 第一批低风险修复（2026-12-14）
+
+来自 Gemini 的 P0/P1/P2 建议核对。只实施第一批低风险项；直播状态区分、Pixiv 重排和
+共享 HTTP 连接池留到第二批。
+
+### 33.1 @Kei 先发回复、后提取记忆
+
+`handle_llm_at` 原先在发送前 `await extract_and_save(...)`。提取会额外打一次非思考 LLM 调用
+（`max_tokens=256`），用户要等这次调用结束才能看到回复；`_maybe_trigger_tidy` 本身只是
+`create_task`，不是延迟来源。
+
+新增 `_deliver_llm_at_reply()`：发送循环用 `try/finally` 包住，发送完成后在 `finish()` 之前
+提取记忆。某段发送失败时仍会尝试提取；提取自身的异常单独捕获，不会盖住发送异常。
+`_maybe_trigger_tidy` 保持不动。
+
+`tests/test_llm_at_reply_order.py` 2 例：正常时顺序为 send → extract；发送抛错时仍执行 extract。
+
+### 33.2 斗鱼解析完成态
+
+旧逻辑在 `fetch()` 成功后只要 `_display_id` / `_real_room_id` 都为 `None` 就调用
+`_resolve_real_room_id()`。当目标本来就是真实 room_id 且没有 vipId 时，解析结束后两个字段
+依然都是 `None`，于是每次成功拿到开播数据都会多抓一次房间网页；`get_display_name()` 里也有
+同样的重复解析。
+
+现在：
+
+- 两个 ID 字段和 `_resolution_done` 移入 `__init__`。
+- 页面请求加 `raise_for_status()`；只有 HTTP 成功且正则解析出 `real_id` 后才置
+  `_resolution_done=True`。确认目标就是真实 room_id、没有 vipId 也属于解析完成。
+- 网络/HTTP 错误、页面结构无法解析时保持 `False`，后续轮询可以重试。
+- 正向解析出的 `real_id` 也保存在实例上；`fetch()`、`get_display_name()` 都以完成态为准。
+
+`tests/test_douyu_live.py` 新增 3 例：连续两次 fetch 只抓一次网页；页面 HTTP 503 不置完成态、
+下次会重试；连续两次 `get_display_name()` 也只解析一次。
+
+### 33.3 Token 用量日期窗口
+
+`llm_token_usage.created_at` 由 SQLite `CURRENT_TIMESTAMP` 写成 UTC，旧查询却用
+`date(created_at)=北京日期` 过滤；北京时间 00:00–08:00 这段会查错「今日/昨日」，
+同时影响 `get_usage_rows()` 的逐条计价。
+
+新增 `_beijing_day_utc_bounds(days_ago, now_cst=None)`，返回与 SQLite 时间字符串同格式的
+UTC 半开区间 `[start, end)`；`get_usage_today()`、`get_usage_yesterday()`、
+`get_usage_rows("today"/"yesterday")` 全部改用它，查询条件改为
+`created_at >= ? AND created_at < ?`。
+
+`tests/test_usage_cache.py` 删除了原来的 `datetime('now','localtime')` 绕过语句
+（旧测试用它规避本地日期 filter），并新增 2 例：
+
+- 固定北京时间 2026-12-15 01:00（UTC 12-14 17:00），验证今天的 UTC 区间是
+  `[12-14 16:00, 12-15 16:00)`，昨天为前一天同窗口；
+- 写入跨北京日界四条记录，验证今日/昨日聚合和 `get_usage_rows()` 都只取落在窗口内的行。
+
+### 33.4 小修
+
+- `handle_read` 的 `memory.mark_spoke()` 移到 `finish()` 之前（`finish()` 会抛
+  `FinishedException`，原位置永远执行不到）。
+- 余额指令的文案不再写「低于阈值」，改为动态显示「低于严重阈值
+  ¥{config.balance_critical_threshold} 后 {config.balance_wait_poll_interval} 秒」。
+- `handle_sensei` 的 Pixiv 分页说明从「每页20」改为「每页50」，与
+  `PIXIV_LIST_PAGE_SIZE=50` 一致。
+
+### 33.5 测试
+
+全量：**374 passed, 2 skipped**。

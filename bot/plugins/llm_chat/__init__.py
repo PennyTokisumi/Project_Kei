@@ -638,8 +638,8 @@ async def handle_read(event: GroupMessageEvent, bot: Bot):
     )
     reply = result.get("content", "").strip() or "……"
 
-    await read_cmd.finish(Message(f"\n{reply}"), at_sender=True)
     memory.mark_spoke(event.group_id)
+    await read_cmd.finish(Message(f"\n{reply}"), at_sender=True)
 
 
 # ══════════════════════════════════════════════════════
@@ -779,7 +779,7 @@ async def handle_sensei(event: GroupMessageEvent):
         "kawaii  -  夸一夸Kei",
         "hello ON/OFF  -  开关启动问候",
         "list  -  显示本群监测列表",
-        "pixivlist [页码]  -  显示本群Pixiv订阅（每页20）",
+        "pixivlist [页码]  -  显示本群Pixiv订阅（每页50）",
         "remove <序号>  -  移除监测目标（群主/管理员）",
         "remove pixiv <UID>  -  取消Pixiv订阅（群主/管理员）",
         "add bilibili_live <房间号>  -  添加B站直播监测",
@@ -927,6 +927,31 @@ async def handle_history(event: GroupMessageEvent, bot: Bot):
 #  @Kei LLM 回复
 # ══════════════════════════════════════════════════════
 
+async def _deliver_llm_at_reply(handler, segments: list[str],
+                                sender_name: str, msg_text: str) -> None:
+    """发送 @Kei 回复，再提取记忆。
+
+    发送循环放在 try/finally 中，确保某段发送失败时也尝试提取记忆；
+    提取本身的异常单独吞掉，避免盖住发送异常。
+    """
+    from .remember import extract_and_save
+
+    try:
+        # 多段回复：第一条带 @，其余接着发
+        for i, seg in enumerate(segments):
+            if i == 0:
+                await handler.send(Message(f"\n{seg}"), at_sender=True)
+            else:
+                await handler.send(Message(seg))
+            if i < len(segments) - 1:
+                await asyncio.sleep(_segment_delay())
+    finally:
+        try:
+            await extract_and_save(sender_name, msg_text, segments[-1])
+        except Exception:
+            pass
+
+
 @llm_at_handler.handle()
 async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
     """@Kei 消息在 KEI ON 的群 → LLM 自然回复"""
@@ -968,21 +993,9 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
     memory.add_assistant_message(gid, segments[-1])
     memory.mark_spoke(gid)
 
-    from .remember import extract_and_save
-    try:
-        await extract_and_save(sender_name, msg_text, segments[-1])
-    except Exception:
-        pass
     await _maybe_trigger_tidy(bot)
 
-    # 多段回复：第一条带 @，其余接着发
-    for i, seg in enumerate(segments):
-        if i == 0:
-            await llm_at_handler.send(Message(f"\n{seg}"), at_sender=True)
-        else:
-            await llm_at_handler.send(Message(seg))
-        if i < len(segments) - 1:
-            await asyncio.sleep(_segment_delay())
+    await _deliver_llm_at_reply(llm_at_handler, segments, sender_name, msg_text)
     await llm_at_handler.finish()
 
 

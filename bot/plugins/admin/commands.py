@@ -512,7 +512,8 @@ async def handle_balance(event: GroupMessageEvent):
         f"提醒阈值: ¥{config.balance_low_threshold:.2f}"
         f"（严重 ¥{config.balance_critical_threshold:.2f}）",
         f"轮询间隔: {config.balance_poll_interval // 60} 分钟"
-        f"（低于阈值后 {config.balance_wait_poll_interval} 秒）",
+        f"（低于严重阈值 ¥{config.balance_critical_threshold:.2f} 后 "
+        f"{config.balance_wait_poll_interval} 秒）",
     ]
     await balance_cmd.finish(
         Message("\n".join(lines)),

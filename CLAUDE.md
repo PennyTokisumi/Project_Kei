@@ -74,7 +74,7 @@ Project_Kei/
 │       ├── bilibili.py    # 共享 headers（注入 Cookie）
 │       ├── db.py          # 全项目唯一 SQLite 连接入口
 │       └── wbi.py         # B站 WBI 签名
-├── tests/                 # pytest（367 个用例）
+├── tests/                 # pytest（374 个用例）
 │   ├── conftest.py        # mock nonebot + 每例独立临时库
 │   ├── test_bilibili_dynamic.py
 │   ├── test_dedup.py
@@ -156,6 +156,8 @@ QQ 拒绝 HTTP 图片，所有图片 URL 经 `_to_https()` 强制转换。
 - `rst != 0` 视为轮播/重播，不算开播。
 - 镜像接口无 `rst` 字段 ⇒ 标记 `is_fallback=True`，`poll_source` 直接跳过，不推送也不更新状态。
 - vipId（自定义短链 `douyu.com/6657`）↔ 真实 room_id 双向解析。
+- 房间号解析有完成态 `_resolution_done`：网页成功解析出 `real_id`（包括确认目标本身就是真实
+  room_id、没有 vipId）后不再重复抓页面；网络/HTTP/页面解析失败不置位，后续轮询重试。
 
 ### 每群独立设置
 `settings` 表 `greeting_{group_id}`（`hello ON/OFF`）与 `llm_enabled_{group_id}`（`KEI ON/OFF`）。
@@ -343,6 +345,11 @@ DeepSeek 按**前缀**做自动上下文缓存，命中部分的计费远低于�
 **缓存统计**：`client.py` 会把 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
 记进 `llm_token_usage.cache_hit_tokens / cache_miss_tokens`（旧库自动 `ALTER TABLE` 补列），
 `@Kei LLM` 会显示命中率。
+
+**用量日期**：`llm_token_usage.created_at` 存的是 UTC；`@Kei LLM` 的今日/昨日与费用查询
+按北京时间自然日统计。`_beijing_day_utc_bounds()` 把北京日界换算成 UTC 半开区间，
+`get_usage_today()` / `get_usage_yesterday()` / `get_usage_rows()` 共用，避免每天
+00:00–08:00 错日。
 
 ### 费用估算（`llm_chat/pricing.py`）
 `@Kei LLM` 的花费**按每条记录逐条计价**，不能拿聚合 token 数乘单一单价 ——
@@ -569,6 +576,9 @@ DeepSeek 账户充值额度增加 ¥100.00，当前余额 ¥133.23。           
 > （多一个少一个都会红）。
 | 自由聊天 | priority 10，排除带 @ 的消息 | 进缓冲区，`IDLE_TIMEOUT 5s / MAX_WAIT 10s / MAX_BATCH 10`，由 LLM 自行判断 `[PASS]` / `[SEP]` 分段 |
 
+**@Kei 先发后记**：`handle_llm_at` 先发完所有分段，再调用 `extract_and_save` 提取长期记忆；
+发送循环用 `try/finally`，发送失败也会尝试提取，提取自身的异常被吞掉以免盖住发送异常。
+
 缓冲区用**版本号防竞态**：每条新消息重建 task 并递增 `_buffer_version`，旧 task 检测到版本不符即自行退出。
 
 ### 回复分段与图片
@@ -699,8 +709,8 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.7.11
-- **测试**：367 passed
+- **版本**：v2.7.12
+- **测试**：374 passed（2 skipped）
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：27 条（锁定 9 / 可整理 18）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）

@@ -9,6 +9,7 @@
 
 import asyncio
 import sys
+from datetime import datetime, timedelta, timezone
 
 from utils.db import get_conn
 
@@ -111,12 +112,6 @@ def test_log_usage_sums_cache_tokens():
     log_token_usage("deepseek-chat", 500, 30,
                     cache_hit_tokens=300, cache_miss_tokens=200)
 
-    # created_at 默认是 UTC，而 get_usage_today 按本地日期过滤；
-    # 这里改成当前本地时间，避免测试恰好跑在跨日时段时误判
-    conn = get_conn()
-    conn.execute("UPDATE llm_token_usage SET created_at = datetime('now','localtime')")
-    conn.commit()
-
     today = get_usage_today()
     assert today["prompt"] == 1500
     assert today["completion"] == 80
@@ -135,6 +130,56 @@ def test_log_usage_sums_cache_tokens():
     yesterday = get_usage_yesterday()
     assert yesterday["cache_hit"] == 0
     assert yesterday["cache_miss"] == 0
+
+
+class TestBeijingDayWindow:
+    """UTC 存储 + 北京时间自然日统计的边界回归"""
+
+    @staticmethod
+    def _fixed_now():
+        # 北京时间 2026-12-15 01:00 = UTC 2026-12-14 17:00
+        return datetime(2026, 12, 15, 1, 0, tzinfo=timezone(timedelta(hours=8)))
+
+    def test_bounds_at_beijing_early_morning(self):
+        from plugins.llm_chat.database import _beijing_day_utc_bounds
+
+        now = self._fixed_now()
+        assert _beijing_day_utc_bounds(0, now) == (
+            "2026-12-14 16:00:00",
+            "2026-12-15 16:00:00",
+        )
+        assert _beijing_day_utc_bounds(1, now) == (
+            "2026-12-13 16:00:00",
+            "2026-12-14 16:00:00",
+        )
+
+    def test_queries_use_beijing_day(self, monkeypatch):
+        from plugins.llm_chat import database as db
+
+        monkeypatch.setattr(db, "_beijing_now", self._fixed_now)
+        init_llm_db()
+        conn = get_conn()
+        for created_at, prompt_tokens in [
+            ("2026-12-14 15:59:59", 1),  # 北京 12-14 23:59:59 → 昨日
+            ("2026-12-14 16:00:00", 2),  # 北京 12-15 00:00:00 → 今日
+            ("2026-12-15 15:59:59", 4),  # 北京 12-15 23:59:59 → 今日
+            ("2026-12-15 16:00:00", 8),  # 北京 12-16 00:00:00 → 明日
+        ]:
+            conn.execute(
+                "INSERT INTO llm_token_usage "
+                "(group_id, model, prompt_tokens, completion_tokens, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (0, "test-model", prompt_tokens, 0, created_at),
+            )
+        conn.commit()
+
+        assert get_usage_today()["prompt"] == 6
+        assert get_usage_yesterday()["prompt"] == 1
+
+        today_rows = db.get_usage_rows("today")
+        yesterday_rows = db.get_usage_rows("yesterday")
+        assert sum(row["prompt_tokens"] for row in today_rows) == 6
+        assert sum(row["prompt_tokens"] for row in yesterday_rows) == 1
 
 
 def test_log_usage_without_cache_defaults_to_zero():

@@ -110,6 +110,71 @@ class TestDouyuFetch:
         items = await source.fetch()
         assert items == []
 
+    @pytest.mark.asyncio
+    async def test_numeric_room_resolution_runs_once(self, httpx_mock):
+        """普通数字房间确认无 vipId 后，后续轮询不再重复抓网页"""
+        from plugins.monitor.sources.douyu_live import DOUYU_API_OFFICIAL
+
+        api_url = DOUYU_API_OFFICIAL.format(room_id="617916")
+        page_url = "https://www.douyu.com/617916"
+        live_payload = {
+            "room": {
+                "room_id": 617916,
+                "room_name": "精彩直播",
+                "show_status": 1,
+                "rst": 0,
+            },
+        }
+        page_html = (
+            '<html><head><meta property="og:url" '
+            'content="https://www.douyu.com/617916"></head>'
+            '<body>window.__NUXT__={"room_id":617916}</body></html>'
+        )
+
+        httpx_mock.add_response(url=api_url, json=live_payload, status_code=200)
+        httpx_mock.add_response(url=page_url, text=page_html, status_code=200)
+        httpx_mock.add_response(url=api_url, json=live_payload, status_code=200)
+
+        source = DouyuLive("617916", 123456)
+        assert len(await source.fetch()) == 1
+        assert len(await source.fetch()) == 1
+        assert source._resolution_done is True
+        page_requests = [
+            request for request in httpx_mock.get_requests()
+            if str(request.url) == page_url
+        ]
+        assert len(page_requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_resolution_http_error_is_retried(self, httpx_mock):
+        """网页请求异常不置完成态，下一次轮询仍需重试"""
+        from plugins.monitor.sources.douyu_live import DOUYU_API_OFFICIAL
+
+        api_url = DOUYU_API_OFFICIAL.format(room_id="617916")
+        page_url = "https://www.douyu.com/617916"
+        live_payload = {"room": {"room_id": 617916, "show_status": 1, "rst": 0}}
+        page_html = (
+            '<html><head><meta property="og:url" '
+            'content="https://www.douyu.com/617916"></head>'
+            '<body>window.__NUXT__={"room_id":617916}</body></html>'
+        )
+
+        httpx_mock.add_response(url=api_url, json=live_payload, status_code=200)
+        httpx_mock.add_response(url=page_url, text=page_html, status_code=503)
+        httpx_mock.add_response(url=api_url, json=live_payload, status_code=200)
+        httpx_mock.add_response(url=page_url, text=page_html, status_code=200)
+
+        source = DouyuLive("617916", 123456)
+        assert len(await source.fetch()) == 1
+        assert source._resolution_done is False
+        assert len(await source.fetch()) == 1
+        assert source._resolution_done is True
+        page_requests = [
+            request for request in httpx_mock.get_requests()
+            if str(request.url) == page_url
+        ]
+        assert len(page_requests) == 2
+
 
 class TestDouyuDisplayName:
     """获取主播名"""
@@ -171,3 +236,33 @@ class TestDouyuDisplayName:
         source = DouyuLive("617916", 123456)
         name = await source.get_display_name()
         assert name == "备用名字"
+
+    @pytest.mark.asyncio
+    async def test_display_name_does_not_reresolve(self, httpx_mock):
+        """已确认无 vipId 后，再次取显示名也不应重复抓网页"""
+        from plugins.monitor.sources.douyu_live import DOUYU_API_OFFICIAL
+
+        api_url = DOUYU_API_OFFICIAL.format(room_id="617916")
+        page_url = "https://www.douyu.com/617916"
+        page_html = (
+            '<html><head><meta property="og:url" '
+            'content="https://www.douyu.com/617916"></head>'
+            '<body>window.__NUXT__={"room_id":617916}</body></html>'
+        )
+
+        httpx_mock.add_response(url=page_url, text=page_html, status_code=200)
+        httpx_mock.add_response(
+            url=api_url, json={"room": {"owner_name": "大主播"}}, status_code=200
+        )
+        httpx_mock.add_response(
+            url=api_url, json={"room": {"owner_name": "大主播"}}, status_code=200
+        )
+
+        source = DouyuLive("617916", 123456)
+        assert await source.get_display_name() == "大主播"
+        assert await source.get_display_name() == "大主播"
+        page_requests = [
+            request for request in httpx_mock.get_requests()
+            if str(request.url) == page_url
+        ]
+        assert len(page_requests) == 1
