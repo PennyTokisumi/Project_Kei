@@ -2111,3 +2111,18 @@ UTC 半开区间 `[start, end)`；`get_usage_today()`、`get_usage_yesterday()`�
 ### 33.5 测试
 
 全量：**374 passed, 2 skipped**。
+
+## 34. 待办：@Kei Claude → @Kei Gemini（Antigravity 桌面端）
+
+用户决定替换现有的 `@Kei Claude` 指令：命令改名为 `@Kei Gemini`，首次调用时在
+Antigravity 桌面 App 中新建一条与 Gemini 的对话，之后一直复用同一条对话，
+并在 Antigravity 界面里直接浏览对话内容。第二批任务（直播失败识别、Pixiv 重排、
+HTTP 连接池）已暂停。
+
+原因：本机 `claude` CLI 是 Claude Code 2.1.296 的壳，但配置实际指向
+`api.deepseek.com`，`opus[1m]` 映射为 DeepSeek V4 Pro——名为“问 Claude”，实际仍是
+DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中可见。
+
+完整背景、本机验证结果、实施步骤、验收标准和风险见
+[`GEMINI_COMMAND_MIGRATION.md`](GEMINI_COMMAND_MIGRATION.md)。当前状态：
+2026-12-14 已完成只读调研和方案文档，**尚未改代码，也未实际创建测试会话**。
