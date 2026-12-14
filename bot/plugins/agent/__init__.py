@@ -415,6 +415,7 @@ async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
     if len(kei_reply) > 2000:
         kei_reply = kei_reply[:2000] + "\n\n[结果过长，已截断]"
 
+    mem_mgr.add_message(event.group_id, sender_name, f"[指令:Gemini] {task}", event.time)
     mem_mgr.add_assistant_message(event.group_id, f"[Gemini回复] {kei_reply[:200]}")
     await gemini_cmd.finish(Message(f"\n{kei_reply}"), at_sender=True)
 
