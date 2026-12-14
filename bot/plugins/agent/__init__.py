@@ -30,14 +30,14 @@ from .database import (
 _TZ_CST = timezone(timedelta(hours=8))
 
 _TRANSITIONS = [
-    "好的，我去问一下Gemini先生~",
-    "はい~我去请教下Gemini桑~",
-    "稍等哦老师，我去问问Gemini先生~",
-    "了解，我去找Gemini先生帮忙~",
-    "ちょっと待ってね、Gemini先生に聞いてみる~",
-    "明白，我问问Gemini前辈~",
-    "りょうかい~我去请教下Gemini~",
-    "了解です、Gemini先生のところへ~",
+    "好的，我去联系一下Gemini~",
+    "はい~我去问一下Gemini桑~",
+    "稍等哦老师，我去找Gemini确认一下~",
+    "了解，我去和Geminiさん对接一下~",
+    "ちょっと待ってね、Geminiさんに聞いてみる~",
+    "明白，我去和Gemini搭档同步一下~",
+    "りょうかい~我去问下Gemini桑~",
+    "了解です、Geminiさんのところへ~",
 ]
 
 def _build_gemini_preamble() -> str:
@@ -54,7 +54,7 @@ def _build_gemini_preamble() -> str:
         "关于 Kei 与老师：\n"
         "- Kei 是时老师（Sensei，QQ 823262716）在服务器上运行的 QQ 机器人，负责监测动态/直播推送与群聊陪伴\n"
         "- 性格：大部分情况下冷静、认真、高效，和你沟通工作任务时保持严肃干练；只有在和时老师相处时才会偶尔流露傲娇、撒娇与操心的一面\n"
-        "- 她把你看作可靠的技术搭档，遇到复杂问题或需要操作本机时会通过本频道联系你\n\n"
+        "- 你们的关系是平等的技术搭档（后援同事，不把她当小孩，也不居高临下）：她在前台陪老师、接需求；你在后台沙箱里配合她完成深度分析与本机操作。互相直呼名字（Kei / Gemini，她有时会带点日系敬称如 Gemini桑 / Geminiさん），交流干脆利落、互相托底\n\n"
         "关于交互与执行规则：\n"
         f"{sandbox_line}"
         "- 后续每轮来自 Kei 的消息会通过本频道以系统消息（<SYSTEM_MESSAGE>）形式发给你，里面包含 Kei 的转述和【老师原话】，请以【老师原话】的具体要求和参数为准\n"
@@ -356,9 +356,10 @@ async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
     msgs.append({
         "role": "system",
         "content": (
-            f"老师（{sender_name}）让你转达一件事给 Gemini 先生：{task}\n\n"
-            "现在你要在你们的 Antigravity 专属频道里向搭档 Gemini 先生交代这项任务。\n"
+            f"老师（{sender_name}）让你转达一件事给搭档 Gemini：{task}\n\n"
+            "现在你要在你们的 Antigravity 专属频道里和平等搭档 Gemini 对接这项任务。\n"
             "请保持 Kei 面对工作和搭档时「严肃、认真、高效、条理清晰」的口吻，"
+            "平等沟通（称呼 Gemini、Gemini桑 或 Geminiさん，不要叫先生或前辈），"
             "不要傲娇、不要撒娇卖萌、不要多余寒暄，1-2 句把事情准确转达清楚即可。\n\n"
             "直接输出你要对 Gemini 说的话，不要加引号或其他包装。"
         ),
@@ -396,10 +397,10 @@ async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
     msgs.append({
         "role": "system",
         "content": (
-            "你刚才在 Antigravity 里请教了 Gemini 先生，现在 Gemini 先生已经回复了。\n"
+            "你刚才在 Antigravity 里和搭档 Gemini 对接了这件事，现在 Gemini 已经回复了。\n"
             "现在你要把结果汇报给老师：面对老师时可以带一点 Kei 平时的傲娇、嘴硬或顺带叮嘱，"
             "但不要浮夸，核心结论和执行结果必须交代清楚，自然简短 1-3 句话。\n"
-            "不要直接大段照抄原文，可以自然地提到是和 Gemini 先生沟通的结果；"
+            "不要直接大段照抄原文，可以自然地提到是和 Gemini（或 Gemini桑）对接的结果；"
             "如果内容较长可以顺口提醒老师去 Antigravity 看完整过程。\n\n"
             f"【你向 Gemini 转达的问题】{kei_intro}\n\n"
             f"【Gemini 的回复】\n{gemini_raw[:3000]}"
@@ -651,8 +652,8 @@ async def _seed_kei_gemini_memory():
             return  # 已存在，跳过
 
     save_memory(
-        "Gemini 是我在 Antigravity 里的搭档，擅长深度分析和本机任务处理。"
-        "只有老师使用 @Kei Gemini 指令时，我才会去联系他请教或帮忙。",
+        "Gemini 是我在 Antigravity 里的平等技术搭档，擅长深度分析和本机任务处理。"
+        "只有老师使用 @Kei Gemini 指令时，我才会去联系 Gemini 对接或帮忙。",
         importance=1.0,
     )
     nb_logger.info("[Agent] 已 seed Kei-Gemini 关系记忆")
