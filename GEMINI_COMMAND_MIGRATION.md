@@ -2,8 +2,24 @@
 
 > 日期：2026-12-14  
 > 基线：`v2.7.12`（提交 `c925c68`，tag `v2.7.12`）  
-> 状态：方案文档；**代码尚未实施**。供后续编码代理阅读并执行。  
-> 读者：接手实现本次迁移的编码代理（下称“实施者”）。
+> 状态：**POC 已验证，生产代码已实施（`v2.7.13`）**。  
+> 读者：项目维护者与后续编码代理。
+
+### POC 实测与落地记录（2026-12-14）
+
+- **POC 会话**：`be0c4f0a-bd2c-4475-ad4b-724df58273a2`（标题 `Kei × Gemini POC`，`projectId=outside-of-project`）。
+- **验证结果**：
+  1. 活跃 Hub 发现：扫描 `daemon/hub_*.json` + 核验 PID 存活且映像名含 `language_server`，从 16 个文件（15 个过期）中精准定位活跃实例。
+  2. 首轮 `agentapi new-conversation` 返回顶层可见会话（`parentConversationId=""`，`ListConversations` 可见）；传 `--model=gemini-4-hydrogen-medium` 实测路由至 `gemini-4-hydrogen-medium`（Hydrogen 中）。
+  3. 续聊普通 `agentapi send-message`（无 `--as-user`）成功唤醒同一会话并保留跨轮记忆（第 2 轮记住暗号 `4242`，第 3 轮准确复述），未创建第二条会话。
+  4. 状态校验改走官方 Connect HTTP+JSON `ConversationService/GetConversation`（`trust_env=False` 直连本机）：可准确读取 `RUN_STATE_RUNNING` / `RUN_STATE_IDLE`，不存在的 UUID 返回 HTTP 404，无需读内部 `conversation_summaries.db`。
+  5. 操控版多步工具调用实测：`step 5` 为带 `tool_calls` 的 `PLANNER_RESPONSE`、`step 6` 为 `GENERIC` 工具输出、`step 7` 为无 `tool_calls` 的最终 `PLANNER_RESPONSE`。若卡在桌面端审批超时，可识别 `pending_tools` 给出精准提示。
+- **落地配置默认值**（均可在 `.env` 覆盖）：
+  - `ANTIGRAVITY_PROJECT_ID=outside-of-project`（后续建好 Kei 专用沙箱 Project 后改此项即可）
+  - `ANTIGRAVITY_MODEL=gemini-4-hydrogen-medium`
+  - `ANTIGRAVITY_TITLE=Kei × Gemini`
+  - `ANTIGRAVITY_TIMEOUT=300`
+- **记忆与人设**：按用户要求删除 `data/db.sqlite3` 中涉及 Claude 的 3 条旧记忆（`[9]`、`[13]`、`[19]`，已备份至 `_backup/db_before_claude_memory_removal_20261214_232507.sqlite3`），清空 `persona.py` 中所有 Claude 设定并替换为 Gemini，新增 `_seed_kei_gemini_memory()`。旧 `data/kei_claude/` 完整保留未删。
 
 ## 0. 一句话目标
 

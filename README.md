@@ -194,7 +194,7 @@ cd bot
 | `status` | 版本 / 目标数 / 运行时长 |
 | `add <平台> <ID>` | 加监测目标（`bilibili_dynamic` / `bilibili_live` / `douyu_live` / `pixiv`） |
 | `list` | 本群监测目标（不含 Pixiv） |
-| `pixivlist [页码]` | Pixiv 订阅列表，每页 20 个 |
+| `pixivlist [页码]` | Pixiv 订阅列表，每页 50 个 |
 | `remove <序号>` | 移除目标（需群主/管理员） |
 | `remove pixiv <UID或名字>` | 取消 Pixiv 订阅（需群主/管理员） |
 | `help` | 帮助 |
@@ -215,7 +215,7 @@ cd bot
 | `read <文件>` | 读 `data/` 下文件并提取记忆 |
 | `sensei` | 含隐藏指令的完整帮助 |
 | `history [N]` | 拉群聊历史存 `data/chatlogs/` |
-| `claude <任务>` | 经 Kei 转述问 Claude CLI |
+| `gemini <任务>` / `gemini reset` | 经 Kei 转述连 Antigravity 桌面端 Gemini 单会话（支持本机任务，`reset` 重建会话） |
 
 ---
 
@@ -234,8 +234,8 @@ Project_Kei/
 │       ├── monitor/           # 监控推送（含 sources/ 各平台解析器）
 │       ├── admin/             # 群指令
 │       ├── llm_chat/          # 对话 / 记忆 / 人设 / 计价
-│       └── agent/             # Claude CLI 集成 + 定时任务
-├── tests/                     # pytest（185 个用例）
+│       └── agent/             # Antigravity Gemini 集成 + 定时任务
+├── tests/                     # pytest（397 个用例）
 ├── data/                      # 运行时状态（gitignore）
 └── snowluma/                  # 协议框架（gitignore，需自行下载）
 ```
@@ -276,7 +276,7 @@ Project_Kei/
 
 ## 版本
 
-当前版本 **v2.5.2**，版本号唯一来源是 `bot/pyproject.toml`。
+当前版本 **v2.7.13**，版本号唯一来源是 `bot/pyproject.toml`。
 
 ```powershell
 # 跑测试

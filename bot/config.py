@@ -126,6 +126,24 @@ class Config(BaseSettings):
         description="是否允许从台词池/语音文本自动提炼说话风格并写入长期记忆",
     )
 
+    # ─── Antigravity Gemini（@Kei Gemini 指令后端）────────────
+    antigravity_project_id: str = Field(
+        default="outside-of-project",
+        description="Antigravity 会话所属项目 ID（建好专用沙箱 Project 后可在此切换）",
+    )
+    antigravity_model: str = Field(
+        default="gemini-4-hydrogen-medium",
+        description="Antigravity 会话固定模型 ID（空串则使用 App 默认模型）",
+    )
+    antigravity_title: str = Field(
+        default="Kei × Gemini",
+        description="Antigravity 桌面端显示的对话标题",
+    )
+    antigravity_timeout: int = Field(
+        default=300,
+        description="单轮等待 Gemini 回复超时（秒）",
+    )
+
     @property
     def llm_api_key(self) -> str:
         return self.gemini_api_key if self.llm_provider == "gemini" else self.deepseek_api_key

@@ -23,7 +23,7 @@ LLM_CHAT = ROOT / "bot/plugins/llm_chat/__init__.py"
 
 # 仅 Sensei 可用的指令（改权限时必须同步改这里）
 SENSEI_ONLY = {
-    "balance", "Claude", "KEI", "LLM", "read", "history",
+    "balance", "Gemini", "KEI", "LLM", "read", "history",
     "memory", "remember", "edit", "imp", "forget",
 }
 

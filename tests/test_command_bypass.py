@@ -68,7 +68,7 @@ class TestLooksLikeCommand:
         "add bilibili_live 123", "remove 3", "hello ON", "chat", "kawaii",
         "KEI ON", "kei off", "LLM", "memory", "remember 0.9 某事",
         "edit 1 新内容", "imp 2 0.8", "forget 3", "sensei", "history 50",
-        "Claude 帮我看看", "claude 帮我看看", "remind 2200 睡觉", "daily 0900 早",
+        "Gemini 帮我看看", "gemini 帮我看看", "remind 2200 睡觉", "daily 0900 早",
     ])
     def test_commands_are_gated(self, text):
         from plugins.llm_chat import _looks_like_command

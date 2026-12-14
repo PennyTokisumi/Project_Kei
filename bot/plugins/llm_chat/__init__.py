@@ -400,8 +400,8 @@ COMMAND_PREFIXES = (
     # llm_chat（本插件）
     "KEI", "LLM", "read", "memory", "remember", "edit", "imp", "forget",
     "sensei", "history",
-    # agent（Claude 集成 + 定时）
-    "Claude", "remind", "daily",
+    # agent（Gemini 集成 + 定时）
+    "Gemini", "remind", "daily",
 )
 
 
@@ -792,7 +792,7 @@ async def handle_sensei(event: GroupMessageEvent):
         "── 以下为 Sensei 专用隐藏指令 ──",
         "",
         "balance  -  查看 DeepSeek 账户余额",
-        "Claude <任务>  -  请 Claude 帮忙处理复杂任务",
+        "Gemini <任务>  -  请 Gemini 帮忙处理复杂/本机任务（Gemini reset 重建会话）",
         "KEI ON/OFF  -  开关 LLM 群聊功能",
         "LLM  -  查询 LLM Token 用量与花费",
         "read <文件名>  -  读取 data/ 下的文件",

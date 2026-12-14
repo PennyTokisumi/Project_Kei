@@ -67,14 +67,15 @@ Project_Kei/
 │   │   │   ├── remember.py     # 自动提取长期记忆
 │   │   │   ├── utils.py        # 消息解析（引用/转发/图片）
 │   │   │   └── file_reader.py  # data/ 下文件安全读取
-│   │   └── agent/              # 功能④：Claude 集成 + 定时
-│   │       ├── __init__.py     # @Kei Claude / remind / daily
+│   │   └── agent/              # 功能④：Antigravity Gemini 集成 + 定时
+│   │       ├── __init__.py     # @Kei Gemini / remind / daily
+│   │       ├── antigravity_gemini.py  # Hub 发现 / ConversationService / agentapi / transcript
 │   │       └── database.py     # scheduled_messages
 │   └── utils/
 │       ├── bilibili.py    # 共享 headers（注入 Cookie）
 │       ├── db.py          # 全项目唯一 SQLite 连接入口
 │       └── wbi.py         # B站 WBI 签名
-├── tests/                 # pytest（374 个用例）
+├── tests/                 # pytest（397 个用例）
 │   ├── conftest.py        # mock nonebot + 每例独立临时库
 │   ├── test_bilibili_dynamic.py
 │   ├── test_dedup.py
@@ -86,7 +87,7 @@ Project_Kei/
 │   ├── db.sqlite3         # 主库
 │   ├── .pid / .startup_ok # 双开检测 / 启动完成信号
 │   ├── chatlogs/          # @Kei history 导出的群聊记录
-│   ├── kei_claude/        # Kei↔Claude 会话（session.json + chat.md）
+│   ├── kei_gemini/        # Kei↔Gemini 会话绑定（session.json + chat.md；旧 kei_claude 保留不动）
 │   ├── logs/ seen/        # 日志 / 已读档
 │   └── voice.txt?         # 注意：实际读取 data/seen/voice.txt 的位置不一致，见 DEEPSEEK.md
 ├── snowluma/              # SnowLuma 2.0.3（不纳入 git）
@@ -623,7 +624,7 @@ DeepSeek 账户充值额度增加 ¥100.00，当前余额 ¥133.23。           
 |---|---|---|---|
 | 3 | `status` | 所有人 | 版本/目标数/运行时长 |
 | 3 | `balance` | **Sensei** | 查 DeepSeek 账户余额（直接打官方接口，不等轮询） |
-| 3 | `claude <任务>` | Sensei | 经 Kei 转述问 Claude CLI（需 `KEI ON`） |
+| 3 | `gemini <任务>` / `gemini reset` | Sensei | 经 Kei 转述连 Antigravity 桌面端 Gemini 单会话（固定 `gemini-4-hydrogen-medium`，需 `KEI ON`） |
 | 3 | `remind <时间> <内容>` | 所有人 | 一次性定时消息 |
 | 3 | `daily <HHMM> <内容>` / `daily off` | 所有人 | 每群每日公告 |
 | 4 | `KEI ON/OFF` | Sensei | 开关 LLM 群聊（ON 会先验证 API） |
@@ -709,12 +710,12 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.7.12
-- **测试**：374 passed（2 skipped）
+- **版本**：v2.7.13
+- **测试**：397 passed（2 skipped）
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
-- **长期记忆**：27 条（锁定 9 / 可整理 18）
+- **长期记忆**：31 条（锁定 8 / 可整理 23；下次启动会自动 seed 1 条 Gemini 搭档锁定记忆）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）
 - **功能**：B站全类型动态 + B站直播 + 斗鱼直播 + **Pixiv 画师作品**监控推送；
   群管理指令；LLM 角色扮演（DeepSeek/Gemini 双供应商，**支持识别群友发的图片**）；
   人设文件 + 事实记忆 + 短期记忆；自由聊天批量判断；回复可拆多条发送；
-  Claude CLI 集成；定时提醒与每日公告。
+  Antigravity Gemini 桌面端单会话集成；定时提醒与每日公告。

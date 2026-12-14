@@ -2112,17 +2112,32 @@ UTC 半开区间 `[start, end)`；`get_usage_today()`、`get_usage_yesterday()`�
 
 全量：**374 passed, 2 skipped**。
 
-## 34. 待办：@Kei Claude → @Kei Gemini（Antigravity 桌面端）
+## 34. v2.7.13 — @Kei Claude → @Kei Gemini（Antigravity 桌面端）
 
 用户决定替换现有的 `@Kei Claude` 指令：命令改名为 `@Kei Gemini`，首次调用时在
 Antigravity 桌面 App 中新建一条与 Gemini 的对话，之后一直复用同一条对话，
-并在 Antigravity 界面里直接浏览对话内容。第二批任务（直播失败识别、Pixiv 重排、
-HTTP 连接池）已暂停。
+并在 Antigravity 界面里直接浏览对话内容（且支持本机操控，后续单独配置专用沙箱 Project）。
+第二批任务（直播失败识别、Pixiv 重排、HTTP 连接池）保持延后。
 
 原因：本机 `claude` CLI 是 Claude Code 2.1.296 的壳，但配置实际指向
 `api.deepseek.com`，`opus[1m]` 映射为 DeepSeek V4 Pro——名为“问 Claude”，实际仍是
 DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中可见。
 
-完整背景、本机验证结果、实施步骤、验收标准和风险见
-[`GEMINI_COMMAND_MIGRATION.md`](GEMINI_COMMAND_MIGRATION.md)。当前状态：
-2026-12-14 已完成只读调研和方案文档，**尚未改代码，也未实际创建测试会话**。
+### 34.1 实施摘要（2026-12-14）
+
+- **POC 验证通过**（会话 `be0c4f0a-bd2c-4475-ad4b-724df58273a2`）：
+  - 扫描 `daemon/hub_*.json` + PID/映像校验可精准发现活跃 `language_server.exe`；
+  - `agentapi new-conversation --model=gemini-4-hydrogen-medium` 实测路由到 `gemini-4-hydrogen-medium`（Hydrogen 中）且桌面侧栏可见；
+  - 续聊普通 `agentapi send-message` 成功唤醒同一会话并保留跨轮记忆；
+  - 官方 `ConversationService/GetConversation`（`trust_env=False`）可查存在（404）与 `RUN_STATE_IDLE/RUNNING`，无需直接读 `conversation_summaries.db`；
+  - 工具调用轮 `transcript.jsonl` 为 `PLANNER_RESPONSE(tool_calls)` → `GENERIC(工具输出)` → `PLANNER_RESPONSE(最终回复)`，超时可识别 `pending_tools` 提示桌面端审批。
+- **新增客户端**：`bot/plugins/agent/antigravity_gemini.py`（Hub 发现、`ConversationService`、参数数组调用 `agentapi`、`transcript.jsonl` 解析、全局 `Semaphore(1)` 串行、`data/kei_gemini/session.json` 持久化、`reset` 显式重建；绝不记录 CSRF token）。
+- **配置项**（`bot/config.py` / `bot/.env.example`）：`ANTIGRAVITY_PROJECT_ID`（默认 `outside-of-project`）、`ANTIGRAVITY_MODEL`（默认 `gemini-4-hydrogen-medium`）、`ANTIGRAVITY_TITLE`（默认 `Kei × Gemini`）、`ANTIGRAVITY_TIMEOUT`（默认 `300`）。
+- **指令与人设**：
+  - `bot/plugins/agent/__init__.py`：`claude_cmd` → `gemini_cmd`（含 `@Kei Gemini reset`），发给 Antigravity 时保留 Kei 口吻并原样附带 `【老师原话】`，`_seed_kei_claude_memory()` → `_seed_kei_gemini_memory()`；
+  - `bot/plugins/llm_chat/persona.py`：移除全部 Claude 设定，改为 Gemini 搭档与 `@Kei Gemini` 联络约束；
+  - `bot/plugins/llm_chat/__init__.py`：`COMMAND_PREFIXES` 与 `handle_sensei` 同步替换为 `Gemini`。
+- **生产库记忆清理**：按安全流程在线备份至 `_backup/db_before_claude_memory_removal_20261214_232507.sqlite3` 并归档原文后，删除涉及 Claude 的 3 条旧记忆（`[9]`、`[13]`、`[19]`，34 → 31 条，残留 0 条）。旧 `data/kei_claude/` 保留不动。
+- **测试**：更新 `test_command_bypass.py` / `test_help_lists.py`，新增 `tests/test_antigravity_gemini.py`（23 例）；全量 **397 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
+
+详细设计、POC 记录与验收清单见 [`GEMINI_COMMAND_MIGRATION.md`](GEMINI_COMMAND_MIGRATION.md)。

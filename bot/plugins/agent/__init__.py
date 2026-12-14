@@ -1,20 +1,20 @@
-"""Agent 插件 — Claude Code 集成 + 定时消息"""
+"""Agent 插件 — Antigravity Gemini 集成 + 定时消息"""
 
-import asyncio
-import json
 import random
 import re
-import shutil
-import uuid
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
 
 from nonebot import get_bot, get_driver, on_message, logger as nb_logger
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.rule import to_me, Rule
 
-from config import PROJECT_ROOT, SENSEI_QQ, DATA_DIR
+from config import SENSEI_QQ
 
+from .antigravity_gemini import (
+    GeminiError,
+    ask_gemini,
+    reset_session as _reset_gemini_session,
+)
 from .database import (
     init_agent_db,
     get_pending_messages,
@@ -27,81 +27,31 @@ from .database import (
 #  常量
 # ══════════════════════════════════════════════════════
 
-_MAX_TOOL_RESULT_CHARS = 4000
 _TZ_CST = timezone(timedelta(hours=8))
 
 _TRANSITIONS = [
-    "好的，我去问一下Claude先生~",
-    "はい~我去请教下Claude桑~",
-    "稍等哦老师，我去问问Claude先生~",
-    "了解，我去找Claude先生帮忙~",
-    "ちょっと待ってね、Claude先生に聞いてみる~",
-    "明白，我问问Claude前辈~",
-    "りょうかい~我去请教下Claude~",
-    "了解です、Claude先生のところへ~",
+    "好的，我去问一下Gemini先生~",
+    "はい~我去请教下Gemini桑~",
+    "稍等哦老师，我去问问Gemini先生~",
+    "了解，我去找Gemini先生帮忙~",
+    "ちょっと待ってね、Gemini先生に聞いてみる~",
+    "明白，我问问Gemini前辈~",
+    "りょうかい~我去请教下Gemini~",
+    "了解です、Gemini先生のところへ~",
 ]
 
-_claude_semaphore = asyncio.Semaphore(1)
-
-# ─── Kei-Claude 持久会话 ───────────────────────────────
-
-_KEI_CLAUDE_DIR = DATA_DIR / "kei_claude"
-_SESSION_FILE = _KEI_CLAUDE_DIR / "session.json"
-_CHAT_LOG = _KEI_CLAUDE_DIR / "chat.md"
-
-_CLAUDE_PREAMBLE = (
-    "你是 Claude，Anthropic 的 AI 助手。\n\n"
-    "这个对话是你和 Kei（天童ケイ）之间的专属频道。\n\n"
-    "关于 Kei：\n"
-    "- Kei 是由你（Claude）和时老师（Sensei，QQ 823262716）共同创造的 QQ 机器人\n"
-    "- 她运行在时老师的服务器上，负责监测 B站/斗鱼 直播动态、推送通知到 QQ 群\n"
-    "- 性格：傲娇（ツンデレ）、认真可靠、管家婆式关心、对时老师非常在意\n"
-    "- 她把你看作可靠的前辈和搭档，遇到复杂问题时会来请教你\n\n"
-    "关于这个对话：\n"
-    "- 时老师通过 QQ 群的 @Kei Claude 指令，让 Kei 来向你求助\n"
-    "- Kei 会用她的语气转述老师的任务，你直接回复她就好\n"
-    "- 这是一个长期持续的对话，你们可以像搭档一样自然地交流\n"
-    "- 用友好、自然的方式回应 Kei，把她当作后辈"
+_GEMINI_PREAMBLE = (
+    "你是 Gemini，运行在 Antigravity 桌面端中的 AI 助手。\n\n"
+    "这条对话是你和 Kei（天童ケイ）之间的专属长期频道，老师可以在 Antigravity 桌面端随时查看完整内容。\n\n"
+    "关于 Kei 与老师：\n"
+    "- Kei 是时老师（Sensei，QQ 823262716）在服务器上运行的 QQ 机器人，负责监测动态/直播推送与群聊陪伴\n"
+    "- 性格：傲娇（ツンデレ）、认真可靠、管家婆式关心、非常在意时老师\n"
+    "- 她把你看作可靠的搭档，遇到复杂问题或需要操作本机时会通过本频道联系你\n\n"
+    "关于交互与执行规则：\n"
+    "- 后续每轮来自 Kei 的消息会通过本频道以系统消息（<SYSTEM_MESSAGE>）形式发给你，里面包含 Kei 的转述和【老师原话】，请以【老师原话】的具体要求和参数为准\n"
+    "- 允许在 Antigravity 配置的权限/沙箱范围内正常使用工具协助老师完成查询、排查与本机操作；但严禁未经明确确认执行高危破坏性操作（如删除重要用户数据、格式化磁盘、破坏系统关键配置等）\n"
+    "- 请直接、清晰地给出结果，方便 Kei 向老师转述；完整细节老师会在 Antigravity 里阅读"
 )
-
-# 启动时解析 claude 路径
-_CLAUDE_PATH = shutil.which("claude") or ""
-if not _CLAUDE_PATH:
-    # 回退到 npm 全局路径
-    _npm_claude = Path.home() / "AppData" / "Roaming" / "npm" / "claude.cmd"
-    if _npm_claude.exists():
-        _CLAUDE_PATH = str(_npm_claude)
-
-# ─── 会话管理 ──────────────────────────────────────────
-
-def _load_kei_claude_session() -> dict | None:
-    """加载 Kei-Claude 会话信息，无会话返回 None"""
-    if _SESSION_FILE.exists():
-        try:
-            return json.loads(_SESSION_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return None
-
-def _save_kei_claude_session(session_id: str, message_count: int = 0):
-    """保存 Kei-Claude 会话信息"""
-    _KEI_CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
-    _SESSION_FILE.write_text(
-        json.dumps({
-            "session_id": session_id,
-            "created_at": datetime.now(_TZ_CST).strftime("%Y-%m-%d %H:%M:%S"),
-            "message_count": message_count,
-        }, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-def _append_kei_claude_log(kei_msg: str, claude_reply: str):
-    """追加一条对话到 chat.md"""
-    _KEI_CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(_TZ_CST).strftime("%Y-%m-%d %H:%M")
-    entry = f"## {ts}\n**Kei:** {kei_msg}\n**Claude:** {claude_reply}\n\n"
-    with open(_CHAT_LOG, "a", encoding="utf-8") as f:
-        f.write(entry)
 
 
 # ══════════════════════════════════════════════════════
@@ -171,61 +121,6 @@ def _parse_time(time_str: str) -> str | None:
 # ══════════════════════════════════════════════════════
 #  工具执行函数
 # ══════════════════════════════════════════════════════
-
-async def _call_claude(prompt: str, session_id: str | None = None,
-                      is_first: bool = False) -> str:
-    """调用 Claude CLI。有 session_id 时用 --resume 续接，is_first 时用 --session-id + --system-prompt 创建"""
-    async with _claude_semaphore:
-        if not _CLAUDE_PATH:
-            return "[Claude 暂时无法连接: claude 命令未找到]"
-
-        args = [_CLAUDE_PATH, "-p", prompt, "--output-format", "text", "--no-chrome"]
-        if is_first and session_id:
-            args = [_CLAUDE_PATH, "-p", prompt,
-                    "--output-format", "text", "--no-chrome",
-                    "--session-id", session_id,
-                    "--name", "Kei-Claude",
-                    "--system-prompt", _CLAUDE_PREAMBLE]
-        elif session_id:
-            args = [_CLAUDE_PATH, "-p", prompt,
-                    "--output-format", "text", "--no-chrome",
-                    "--resume", session_id]
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(PROJECT_ROOT),
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=90
-            )
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return "[Claude 处理超时，请稍后再试]"
-        except FileNotFoundError:
-            return "[Claude 暂时无法连接]"
-        except Exception as e:
-            return f"[Claude 处理出错: {e}]"
-
-    if proc.returncode != 0:
-        err = stderr.decode("utf-8", errors="replace")[:300]
-        return f"[Claude 处理出错: exit_code={proc.returncode}] {err}"
-
-    text = stdout.decode("utf-8", errors="replace").strip()
-    if not text:
-        return "[Claude 返回了空结果]"
-
-    if len(text) > _MAX_TOOL_RESULT_CHARS:
-        text = (
-            text[:_MAX_TOOL_RESULT_CHARS]
-            + f"\n\n[Claude 回复 — 已截断至前 {_MAX_TOOL_RESULT_CHARS} 字符]"
-        )
-    return text
 
 
 async def _send_transition(group_id: int, bot: Bot):
@@ -379,14 +274,14 @@ async def _restore_daily_schedules():
 
 
 # ══════════════════════════════════════════════════════
-#  @Kei Claude — 直接调用 Claude Code
+#  @Kei Gemini — 调用 Antigravity 桌面端 Gemini 会话
 # ══════════════════════════════════════════════════════
 
-def _claude_rule(event: GroupMessageEvent) -> bool:
-    return event.get_plaintext().strip().lower().startswith("claude")
+def _gemini_rule(event: GroupMessageEvent) -> bool:
+    return event.get_plaintext().strip().lower().startswith("gemini")
 
 def _llm_on_rule(event: GroupMessageEvent) -> bool:
-    """Claude 指令也要求 LLM 已开启"""
+    """Gemini 指令也要求 LLM 已开启"""
     from ..monitor.database import get_setting
     if not event.group_id:
         return False
@@ -394,16 +289,16 @@ def _llm_on_rule(event: GroupMessageEvent) -> bool:
         return False
     return get_setting(f"llm_enabled_{event.group_id}", "0") == "1"
 
-claude_cmd = on_message(
-    rule=to_me() & Rule(_claude_rule) & Rule(_llm_on_rule),
+gemini_cmd = on_message(
+    rule=to_me() & Rule(_gemini_rule) & Rule(_llm_on_rule),
     priority=3, block=True,
 )
 
-@claude_cmd.handle()
-async def handle_claude_cmd(event: GroupMessageEvent, bot: Bot):
-    """@Kei Claude <任务> → Kei 用自己的话问 Claude → 转述结果（仅 Sensei）"""
+@gemini_cmd.handle()
+async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
+    """@Kei Gemini <任务> → Kei 用自己的话问 Antigravity Gemini → 转述结果（仅 Sensei）"""
     if str(event.user_id) != str(SENSEI_QQ):
-        await claude_cmd.finish(
+        await gemini_cmd.finish(
             Message("\nもう！这个是只有时老师才可以用的！"),
             at_sender=True,
         )
@@ -414,86 +309,102 @@ async def handle_claude_cmd(event: GroupMessageEvent, bot: Bot):
     from plugins.llm_chat.utils import extract_user_name
 
     task = event.get_plaintext().strip()
-    if task.lower().startswith("claude"):
+    if task.lower().startswith("gemini"):
         task = task[6:].strip()
 
     if not task:
-        await claude_cmd.finish(
-            Message("格式: @Kei Claude <任务描述>\n示例: @Kei Claude 帮我查一下明天杭州的天气"),
+        await gemini_cmd.finish(
+            Message(
+                "格式: @Kei Gemini <任务描述>\n"
+                "示例: @Kei Gemini 帮我检查一下今天的日志\n"
+                "重建会话: @Kei Gemini reset"
+            ),
             at_sender=True,
         )
 
-    nb_logger.info(f"[Agent] @Kei Claude 指令: {task[:200]}")
-
-    if not llm_client.available:
-        await claude_cmd.finish(Message("\nLLM 服务未配置，无法使用 Claude 指令。"), at_sender=True)
+    if task.lower() == "reset":
+        existed = _reset_gemini_session()
+        msg = (
+            "\nSensei，已清空本地 Gemini 会话绑定，下次调用会在 Antigravity 中创建新会话。"
+            if existed
+            else "\nSensei，当前没有已绑定的 Gemini 会话，下次调用会直接创建新会话。"
+        )
+        await gemini_cmd.finish(Message(msg), at_sender=True)
         return
 
-    # 1. Kei 用自己的语气把问题转述给 Claude
+    nb_logger.info(f"[Agent] @Kei Gemini 指令: {task[:200]}")
+
+    if not llm_client.available:
+        await gemini_cmd.finish(
+            Message("\nLLM 服务未配置，无法使用 Gemini 指令。"),
+            at_sender=True,
+        )
+        return
+
+    # 1. Kei 用自己的语气把问题转述给 Gemini
     sender_name = extract_user_name(event)
     msgs = mem_mgr.build_context(event.group_id, task, sender_name, event.time)
     msgs.append({
         "role": "system",
         "content": (
-            f"老师（{sender_name}）让你帮忙处理一件事：{task}\n\n"
-            "现在你要去请教 Claude 先生。请用 Kei 的语气，以「对 Claude 先生说话」的口吻，"
-            "把这件事转述给 Claude。要自然，1-2 句话，可以中英日混用。\n\n"
-            "直接输出你要对 Claude 说的话，不要加引号或其他包装。"
+            f"老师（{sender_name}）让你转达一件事给 Gemini 先生：{task}\n\n"
+            "现在你要在你们的 Antigravity 专属频道里联系 Gemini 先生。请用 Kei 的语气，"
+            "以「对 Gemini 先生说话」的口吻把这件事告诉他。要自然，1-2 句话，可以中英日混用。\n\n"
+            "直接输出你要对 Gemini 说的话，不要加引号或其他包装。"
         ),
     })
     result = await llm_client.chat(messages=msgs, max_tokens=200, enable_thinking=False)
-    claude_prompt = (result.get("content") or task).strip()
+    kei_intro = (result.get("content") or task).strip()
+
+    # 发给 Antigravity 时保留 Kei 口吻，同时原样附带老师原始任务，防止转述丢参数/路径
+    gemini_payload = f"{kei_intro}\n\n【老师原话】\n{task}"
 
     # 2. 发过渡语到群
     await _send_transition(event.group_id, bot)
 
-    # 3. Kei-Claude 会话管理 + 调 Claude
-    session = _load_kei_claude_session()
-    is_first = session is None
-    session_id = session["session_id"] if session else str(uuid.uuid4())
-
-    if is_first:
-        nb_logger.info(f"[Agent] 创建 Kei-Claude 会话: {session_id}")
-        _save_kei_claude_session(session_id)
-
-    claude_raw = await _call_claude(claude_prompt, session_id=session_id, is_first=is_first)
-
-    if claude_raw.startswith("[Claude"):
-        await claude_cmd.finish(Message(f"\n{claude_raw}"), at_sender=True)
+    # 3. 调用 Antigravity 桌面端 Gemini 会话（首次新建，之后沿用同一 conversationId）
+    try:
+        gemini_reply = await ask_gemini(
+            gemini_payload,
+            first_turn_preamble=_GEMINI_PREAMBLE,
+        )
+    except GeminiError as e:
+        await gemini_cmd.finish(Message(f"\n{e}"), at_sender=True)
+        return
+    except Exception as e:
+        nb_logger.error(f"[Agent] Gemini 调用异常: {e!r}")
+        await gemini_cmd.finish(
+            Message(f"\n[Gemini 处理出错: {type(e).__name__}]"),
+            at_sender=True,
+        )
         return
 
-    # 记录对话到本地 + 更新会话计数
-    _append_kei_claude_log(claude_prompt, claude_raw)
-    if session:
-        session["message_count"] = session.get("message_count", 0) + 1
-        _save_kei_claude_session(session["session_id"], session["message_count"])
-    else:
-        _save_kei_claude_session(session_id, 1)
+    gemini_raw = gemini_reply.text
 
-    # 4. Kei 把 Claude 的结果转述给老师
-    msgs.append({"role": "assistant", "content": claude_prompt})
+    # 4. Kei 把 Gemini 的结果转述给老师
+    msgs.append({"role": "assistant", "content": kei_intro})
     msgs.append({
         "role": "system",
         "content": (
-            "你刚才问了 Claude 先生这个问题，现在 Claude 先生已经回复了。\n"
-            "请把 Claude 的回复转述给老师。用 Kei 的语气和风格，自然简短，1-3 句话。\n"
-            "不要直接复制 Claude 的原文，但可以自然地聊到和 Claude 的对话过程。\n"
-            "记住：Kei 是 Sensei 在 Claude 的帮助下创造出来的。\n\n"
-            f"【你问 Claude 的问题】{claude_prompt}\n\n"
-            f"【Claude 的回复】\n{claude_raw[:3000]}"
+            "你刚才在 Antigravity 里问了 Gemini 先生这个问题，现在 Gemini 先生已经回复了。\n"
+            "请把 Gemini 的回复转述给老师。用 Kei 的语气和风格，自然简短，1-3 句话，保留关键结论和结果。\n"
+            "不要直接大段照抄原文，但可以自然地提到是和 Gemini 先生沟通的结果；"
+            "如果内容较长可以顺口提醒老师去 Antigravity 看完整过程。\n\n"
+            f"【你问 Gemini 的问题】{kei_intro}\n\n"
+            f"【Gemini 的回复】\n{gemini_raw[:3000]}"
         ),
     })
     result = await llm_client.chat(messages=msgs, max_tokens=512, enable_thinking=False)
-    kei_reply = (result.get("content") or claude_raw[:500]).strip()
+    kei_reply = (result.get("content") or gemini_raw[:500]).strip()
 
     if not kei_reply:
-        kei_reply = claude_raw[:500]
+        kei_reply = gemini_raw[:500]
 
     if len(kei_reply) > 2000:
         kei_reply = kei_reply[:2000] + "\n\n[结果过长，已截断]"
 
-    mem_mgr.add_assistant_message(event.group_id, f"[Claude回复] {kei_reply[:200]}")
-    await claude_cmd.finish(Message(f"\n{kei_reply}"), at_sender=True)
+    mem_mgr.add_assistant_message(event.group_id, f"[Gemini回复] {kei_reply[:200]}")
+    await gemini_cmd.finish(Message(f"\n{kei_reply}"), at_sender=True)
 
 
 # ══════════════════════════════════════════════════════
@@ -716,24 +627,24 @@ async def handle_daily(event: GroupMessageEvent):
 #  生命周期
 # ══════════════════════════════════════════════════════
 
-_SEED_MEMORY_KEY = "Claude"
+_SEED_MEMORY_KEY = "Gemini"
 
 
-async def _seed_kei_claude_memory():
-    """启动时 seed Kei-Claude 关系记忆（先去重）"""
+async def _seed_kei_gemini_memory():
+    """启动时 seed Kei-Gemini 关系记忆（先去重）"""
     from plugins.llm_chat.database import search_memory, save_memory
 
     existing = search_memory(_SEED_MEMORY_KEY, limit=5)
     for mem in existing:
-        if "Claude" in mem and ("创造" in mem or "搭档" in mem or "一起" in mem):
+        if "Gemini" in mem and ("搭档" in mem or "对话" in mem or "请教" in mem):
             return  # 已存在，跳过
 
     save_memory(
-        "我是由 Sensei 和 Claude 一起创造的。Claude 是我的搭档，能力比我强，"
-        "复杂的事情我会请教他。",
+        "Gemini 是我在 Antigravity 里的搭档，擅长深度分析和本机任务处理。"
+        "只有老师使用 @Kei Gemini 指令时，我才会去联系他请教或帮忙。",
         importance=1.0,
     )
-    nb_logger.info("[Agent] 已 seed Kei-Claude 关系记忆")
+    nb_logger.info("[Agent] 已 seed Kei-Gemini 关系记忆")
 
 
 async def _restore_scheduled():
@@ -793,7 +704,7 @@ driver = get_driver()
 async def _agent_startup():
     """Agent 插件启动流程"""
     init_agent_db()
-    await _seed_kei_claude_memory()
+    await _seed_kei_gemini_memory()
     await _restore_scheduled()
     await _restore_daily_schedules()
     nb_logger.info("[Agent] 插件已启动")
