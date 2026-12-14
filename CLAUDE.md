@@ -303,7 +303,7 @@ SQLite 不更新 `last_insert_rowid()`，拿到的是本连接**上一次 INSERT
 2. **长期** `llm_memory`：只存**事实类**记忆（关系、生日、往事、偏好）。
    `importance == 1.0` 视为锁定，自动整理（`get_tidyable_memories` / `replace_memories`）不会动它。
    风格/性格条目**不再进数据库**（v2.1.8 前是 15 条 `[说话风格]`/`[性格特点]`，已合并进 persona.py）。
-3. **短期** `llm_short_term` + 内存 `deque(maxlen=10)`，按群隔离。
+3. **短期** `llm_short_term` + 内存 `deque(maxlen=20)`，按群隔离。
 
 **记忆预算分两层计，互不挤占**（`memory.py`）：
 `MEMORY_LOCKED_LIMIT = 20`（imp ≥ 1.0）+ `MEMORY_FACT_LIMIT = 30`（imp < 1.0）。
@@ -559,7 +559,7 @@ DeepSeek 账户充值额度增加 ¥100.00，当前余额 ¥133.23。           
 「梁文锋」也只作为**事实**写进赠送事件的事实块（`DeepSeek 的创始人是梁文锋`），
 实测她约 2/3 的概率自然提到他，剩下 1/3 不提——反而更像真人。
 
-旁白**不写进短期记忆**：每 30 分钟的播报会挤占 `deque(10)`，把真正的对话挤掉。
+旁白**不写进短期记忆**：每 30 分钟的播报会挤占 `deque(20)`，把真正的对话挤掉。
 
 **旁白可以分多条发**：`kei_balance_comment()` 返回 `list[str]`（1~3 条），
 分段直接复用聊天通道的 `_split_reply()` —— 认 `[SEP]`、空行、≤3 行的单换行，封顶 3 段。

@@ -20,7 +20,10 @@ from .persona import PERSONA_PROMPT
 MEMORY_LOCKED_LIMIT = 20   # importance >= 1.0 的锁定事实
 MEMORY_FACT_LIMIT = 30     # 可整理的近期事实
 
-# {group_id: deque(maxlen=10)}，元素为 (ev_time, role, text)
+# 每群短期记忆保留条数（含群友发言、Kei 回复与推送摘要）
+SHORT_TERM_LIMIT = 20
+
+# {group_id: deque(maxlen=SHORT_TERM_LIMIT)}，元素为 (ev_time, role, text)
 _short_term: dict[int, deque] = {}
 
 # 最近一次 AI 发言时间，用于冷却控制 {group_id: timestamp}
@@ -51,15 +54,15 @@ class MemoryManager:
     @classmethod
     def load_from_db(cls):
         """启动时从 DB 恢复短期记忆"""
-        groups = load_all_short_term_groups(limit_per_group=10)
+        groups = load_all_short_term_groups(limit_per_group=SHORT_TERM_LIMIT)
         for gid, entries in groups.items():
-            _short_term[gid] = deque(maxlen=10)
+            _short_term[gid] = deque(maxlen=SHORT_TERM_LIMIT)
             for i, e in enumerate(entries):
                 text = f"{e['sender']}: {e['content']}" if e['role'] == 'user' else e['content']
                 _insert_sorted(_short_term[gid], (i, e['role'], text))
         # 清理 DB 中过旧记录
         for gid in groups:
-            cleanup_short_term(gid, max_count=10)
+            cleanup_short_term(gid, max_count=SHORT_TERM_LIMIT)
 
     # ─── 短期记忆 ────────────────────────────────────
 
@@ -67,7 +70,7 @@ class MemoryManager:
     def add_message(cls, group_id: int, sender: str, content: str, ev_time: int = 0):
         """记录用户消息（按群，按事件时间排序插入）"""
         if group_id not in _short_term:
-            _short_term[group_id] = deque(maxlen=10)
+            _short_term[group_id] = deque(maxlen=SHORT_TERM_LIMIT)
         _insert_sorted(_short_term[group_id], (ev_time, "user", f"{sender}: {content}"))
         save_short_term(group_id, "user", sender, content)
 
@@ -75,7 +78,7 @@ class MemoryManager:
     def add_assistant_message(cls, group_id: int, content: str):
         """记录 Kei 自己的回复（用当前时间排序）"""
         if group_id not in _short_term:
-            _short_term[group_id] = deque(maxlen=10)
+            _short_term[group_id] = deque(maxlen=SHORT_TERM_LIMIT)
         _insert_sorted(_short_term[group_id], (int(time.time()), "assistant", content))
         save_short_term(group_id, "assistant", "", content)
 
