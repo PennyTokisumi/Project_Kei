@@ -12,7 +12,7 @@ import random
 import re
 import time as _time
 
-from nonebot import get_driver, on_message
+from nonebot import get_driver, logger as nb_logger, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.rule import Rule, to_me, startswith
 
@@ -199,16 +199,13 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
     msgs_for_llm.append({
         "role": "system",
         "content": (
-            "【指令】以上是最近堆积的群聊消息。请以 Kei 的身份自行判断是否回复。\n"
-            "原则：沉默是默认状态。绝大多数消息都应该 [PASS]。\n"
-            "只在以下情况考虑回复（满足一条还不够，要你确实有话想说才回）：\n"
-            "1. 被点名 @Kei 或提到 Kei/ケイ/凯伊\n"
-            "2. 你真正感兴趣的话题（蔚蓝档案、ACG、编程、AI）且你有强烈想说的\n"
-            "3. Sensei 对你说话\n"
-            "注意：同一轮对话最多回复1条，别每句都接。\n"
-            "消息带图片时图片内容已经一并给你了，可以自然聊到。\n"
-            "决定不回复 → [PASS]。可以自己判断要不要分成两三条发（用 [SEP] 隔开），"
-            "觉得一句话说完更自然就只说一条，最多 3 条。"
+            "【指令】以上是最近堆积的群聊消息，请以 Kei 的身份自行决定是否回复：\n"
+            f"- 对 Sensei（QQ {SENSEI_QQ}）保持高敏感：他在对你说话或分享日常时通常都会回应，"
+            "只有你真的不想接或话题已结束时再 [PASS]。\n"
+            "- 对其他群友默认沉默、别每句都接，仅在被提到或遇到真正感兴趣的话题"
+            "（蔚蓝档案、ACG、编程、AI）且有话想说时再回。\n"
+            "- 不回复只输出 [PASS]。带图时你已能看到图片内容。"
+            "可按需用 [SEP] 分段（最多 3 条），一句能说完就只发一条。"
         )
     })
 
@@ -220,6 +217,17 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
 
     segments = _split_reply(reply)
     if not segments:
+        if result.get("error"):
+            nb_logger.warning(f"[free_chat] 群 {gid} LLM 调用失败，跳过回复: {result['error']}")
+        elif not reply:
+            nb_logger.info(
+                f"[free_chat] 群 {gid} 模型返回空正文"
+                f"（finish={result.get('finish_reason') or '-'}），跳过回复"
+            )
+        elif reply == "[PASS]" or "[PASS]" in reply:
+            nb_logger.info(f"[free_chat] 群 {gid} Kei 选择沉默 ([PASS])")
+        else:
+            nb_logger.info(f"[free_chat] 群 {gid} 回复被分段过滤清空: {reply[:40]!r}")
         return
 
     from .remember import extract_and_save
@@ -227,8 +235,8 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
         try:
             await bot.send_group_msg(group_id=gid, message=Message(seg))
             memory.add_assistant_message(gid, seg)
-        except Exception:
-            pass
+        except Exception as e:
+            nb_logger.warning(f"[free_chat] 群 {gid} 发送回复失败: {e!r}")
         if i < len(segments) - 1:
             await asyncio.sleep(_segment_delay())
 
@@ -241,6 +249,15 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
         pass
 
     await _maybe_trigger_tidy(bot)
+
+
+def _log_flush_task_error(task: asyncio.Task, gid: int) -> None:
+    """捕获后台缓冲刷新任务的未处理异常，避免静默吞错"""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        nb_logger.opt(exception=exc).error(f"[free_chat] 群 {gid} 缓冲刷新任务异常")
 
 
 async def _schedule_flush(gid: int, bot: Bot):
@@ -256,7 +273,9 @@ async def _schedule_flush(gid: int, bot: Bot):
     old = _buffer_tasks.get(gid)
     if old and not old.done():
         old.cancel()
-    _buffer_tasks[gid] = asyncio.create_task(_flush_buffer(gid, bot, version))
+    task = asyncio.create_task(_flush_buffer(gid, bot, version))
+    task.add_done_callback(lambda t, g=gid: _log_flush_task_error(t, g))
+    _buffer_tasks[gid] = task
 
 
 # ─── 自动记忆整理 ─────────────────────────────────────

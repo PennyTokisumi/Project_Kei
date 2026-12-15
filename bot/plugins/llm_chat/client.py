@@ -159,6 +159,7 @@ class LLMClient:
         elapsed = time.monotonic() - start
         choice = data.get("choices", [{}])[0]
         message = choice.get("message", {})
+        finish_reason = choice.get("finish_reason") or ""
         usage = data.get("usage", {})
 
         prompt_tokens = usage.get("prompt_tokens", 0)
@@ -169,23 +170,44 @@ class LLMClient:
         cache_miss_tokens = usage.get("prompt_cache_miss_tokens") or 0
 
         # 思考内容走独立的 reasoning_content 字段（不计入 content）。
-        # content 为空而 reasoning 有内容 = 思考把 max_tokens 吃光了，
-        # 这是开启 thinking 后最容易踩的坑，必须打出可操作的日志。
+        # 区分两种「有思考但正文为空」：
+        # 1. finish_reason == "length"：思考真的吃光了 max_tokens；
+        # 2. 非 length（deepseek-flash 偶发在思考结束后返回空正文）：
+        #    记下本次用量后，自动用 enable_thinking=False 重试一次兜底。
         reasoning = message.get("reasoning_content") or ""
         content = message.get("content") or ""
+        tool_calls = message.get("tool_calls")
         if reasoning:
             nb_logger.info(f"LLM 思考内容 {len(reasoning)} 字符（不计入 content）")
-        if reasoning and not content.strip():
-            nb_logger.warning(
-                f"LLM 只输出了思考、正文为空：思考 {len(reasoning)} 字符吃光了 "
-                f"max_tokens={max_tokens}。请调大 max_tokens，或设 LLM_ENABLE_THINKING=false"
-            )
+
+        should_retry_no_thinking = False
+        if reasoning and not content.strip() and not tool_calls:
+            if finish_reason == "length":
+                nb_logger.warning(
+                    f"LLM 只输出了思考、正文为空：思考 {len(reasoning)} 字符吃光了 "
+                    f"max_tokens={max_tokens}（finish_reason=length）。"
+                    f"请调大 max_tokens，或设 LLM_ENABLE_THINKING=false"
+                )
+            elif enable_thinking and not self._is_gemini:
+                should_retry_no_thinking = True
+                nb_logger.warning(
+                    f"LLM 只输出了思考、正文为空（思考 {len(reasoning)} 字符，"
+                    f"completion={completion_tokens}/{max_tokens}，"
+                    f"finish_reason={finish_reason or 'unknown'}），"
+                    f"自动关闭思考重试一次"
+                )
+            else:
+                nb_logger.warning(
+                    f"LLM 只输出了思考、正文为空（思考 {len(reasoning)} 字符，"
+                    f"completion={completion_tokens}/{max_tokens}，"
+                    f"finish_reason={finish_reason or 'unknown'}）"
+                )
 
         nb_logger.info(
             f"LLM 请求完成 [{self._model}] "
             f"prompt={prompt_tokens} completion={completion_tokens} "
             f"cache={cache_hit_tokens}/{cache_miss_tokens} "
-            f"耗时={elapsed:.1f}s"
+            f"finish={finish_reason or '-'} 耗时={elapsed:.1f}s"
         )
 
         self._record_usage(
@@ -193,10 +215,21 @@ class LLMClient:
             cache_hit_tokens, cache_miss_tokens,
         )
 
+        if should_retry_no_thinking:
+            return await self.chat(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                enable_thinking=False,
+                thinking_effort=thinking_effort,
+            )
+
         return {
             "content": content,
-            "tool_calls": message.get("tool_calls"),
+            "tool_calls": tool_calls,
             "reasoning_chars": len(reasoning),
+            "finish_reason": finish_reason,
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,

@@ -4,9 +4,11 @@
 （官方明说 thinking 模式不支持 temperature），所以用测试把它们钉住。
 """
 
+import asyncio
 import pytest
 
 from config import config
+from plugins.llm_chat import client as client_mod
 from plugins.llm_chat.client import LLMClient, normalize_effort
 
 
@@ -100,3 +102,193 @@ class TestBuildPayload:
     def test_model_name_in_payload(self):
         p = self._client()._build_payload([], 0.7, 512, None, False, "low")
         assert p["model"] == "deepseek-flash"
+
+
+class TestThinkingEmptyContentFallback:
+    """开启 thinking 时「有思考但正文为空」的 finish_reason 分流与一次关闭思考重试"""
+
+    @staticmethod
+    def _make_fake_client(responses: list[dict], sent_payloads: list[dict]):
+        class _FakeResp:
+            def __init__(self, data: dict):
+                self._data = data
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._data
+
+        class _FakeAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                sent_payloads.append(json)
+                return _FakeResp(responses[len(sent_payloads) - 1])
+
+        return lambda **kwargs: _FakeAsyncClient()
+
+    @staticmethod
+    def _client(gemini: bool = False) -> LLMClient:
+        c = LLMClient()
+        c._api_key = "test-key"
+        c._model = "deepseek-flash"
+        c._base_url = "https://api.example.test/v1"
+        c._is_gemini = gemini
+        return c
+
+    def test_retries_once_without_thinking_on_stop_empty_content(self, monkeypatch):
+        """finish_reason=stop 且正文为空 → 自动关思考重试一次，并如实记录两次用量"""
+        sent: list[dict] = []
+        recorded: list[tuple] = []
+        responses = [
+            {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"reasoning_content": "想了一堆话", "content": ""},
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 60},
+            },
+            {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": "知道啦，老师快去睡。"},
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 15},
+            },
+        ]
+        monkeypatch.setattr(client_mod, "new_client", self._make_fake_client(responses, sent))
+        monkeypatch.setattr(LLMClient, "_record_usage", staticmethod(lambda *a, **kw: recorded.append((a, kw))))
+
+        res = asyncio.run(self._client().chat(
+            messages=[{"role": "user", "content": "晚安"}],
+            max_tokens=2048,
+            enable_thinking=True,
+            thinking_effort="high",
+        ))
+
+        assert len(sent) == 2
+        assert sent[0].get("reasoning_effort") == "high"
+        assert sent[1].get("thinking") == {"type": "disabled"}
+        assert "reasoning_effort" not in sent[1]
+        assert res["content"] == "知道啦，老师快去睡。"
+        assert res["finish_reason"] == "stop"
+        assert len(recorded) == 2
+
+    def test_retry_still_respects_pass(self, monkeypatch):
+        """关思考重试后如果模型主动回 [PASS]，应原样返回而不是强行回复"""
+        sent: list[dict] = []
+        responses = [
+            {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"reasoning_content": "已经道过晚安了", "content": ""},
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            },
+            {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": "[PASS]"},
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 3},
+            },
+        ]
+        monkeypatch.setattr(client_mod, "new_client", self._make_fake_client(responses, sent))
+        monkeypatch.setattr(LLMClient, "_record_usage", staticmethod(lambda *a, **kw: None))
+
+        res = asyncio.run(self._client().chat(
+            messages=[{"role": "user", "content": "晚安"}],
+            max_tokens=2048,
+            enable_thinking=True,
+        ))
+        assert len(sent) == 2
+        assert res["content"] == "[PASS]"
+
+    def test_no_retry_when_finish_reason_is_length(self, monkeypatch):
+        """真正吃光 max_tokens（finish_reason=length）时不重试"""
+        sent: list[dict] = []
+        responses = [
+            {
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": {"reasoning_content": "很长的思考", "content": ""},
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 512},
+            },
+        ]
+        monkeypatch.setattr(client_mod, "new_client", self._make_fake_client(responses, sent))
+        monkeypatch.setattr(LLMClient, "_record_usage", staticmethod(lambda *a, **kw: None))
+
+        res = asyncio.run(self._client().chat(
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=512,
+            enable_thinking=True,
+        ))
+        assert len(sent) == 1
+        assert res["content"] == ""
+        assert res["finish_reason"] == "length"
+
+    def test_no_retry_when_tool_calls_present(self, monkeypatch):
+        """工具调用时 content 本来就允许为空，不触发重试"""
+        sent: list[dict] = []
+        responses = [
+            {
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "reasoning_content": "需要调工具",
+                        "content": "",
+                        "tool_calls": [{"id": "1", "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
+                    },
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+            },
+        ]
+        monkeypatch.setattr(client_mod, "new_client", self._make_fake_client(responses, sent))
+        monkeypatch.setattr(LLMClient, "_record_usage", staticmethod(lambda *a, **kw: None))
+
+        res = asyncio.run(self._client().chat(
+            messages=[{"role": "user", "content": "查一下"}],
+            max_tokens=2048,
+            enable_thinking=True,
+        ))
+        assert len(sent) == 1
+        assert res["tool_calls"] is not None
+
+    def test_no_retry_for_gemini_and_no_infinite_loop(self, monkeypatch):
+        """Gemini 不走 DeepSeek 的 thinking 开关，且 DeepSeek 重试仍为空时不死循环"""
+        sent_gemini: list[dict] = []
+        empty_resp = [{
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"reasoning_content": "思考", "content": ""},
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+        }]
+        monkeypatch.setattr(client_mod, "new_client", self._make_fake_client(empty_resp, sent_gemini))
+        monkeypatch.setattr(LLMClient, "_record_usage", staticmethod(lambda *a, **kw: None))
+
+        asyncio.run(self._client(gemini=True).chat(
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=512,
+            enable_thinking=True,
+        ))
+        assert len(sent_gemini) == 1
+
+        sent_ds: list[dict] = []
+        monkeypatch.setattr(
+            client_mod, "new_client",
+            self._make_fake_client([empty_resp[0], empty_resp[0]], sent_ds),
+        )
+        res = asyncio.run(self._client(gemini=False).chat(
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=512,
+            enable_thinking=True,
+        ))
+        assert len(sent_ds) == 2
+        assert res["content"] == ""
