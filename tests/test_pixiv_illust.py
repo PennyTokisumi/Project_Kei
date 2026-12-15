@@ -584,6 +584,94 @@ class TestNewTargetImmediatePoll:
         # 间隔仍然按平台走
         assert captured["seconds"] == 300
 
+
+class TestReloadReschedulesPixivInterval:
+    """订阅数变动时，已有 Pixiv 任务动态同步间隔，且保留原有 next_run_time 错峰"""
+
+    @pytest.mark.asyncio
+    async def test_existing_pixiv_jobs_update_interval_and_keep_stagger(
+        self, monkeypatch
+    ):
+        from datetime import datetime, timedelta
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+        from plugins.monitor import scheduler as sched_mod
+        from plugins.monitor.database import add_target, init_db, remove_target
+
+        init_db()
+        ids = []
+        # 先加 60 个 Pixiv 订阅（60 × 6 = 360s > 300s）和一个 B站直播订阅
+        for i in range(60):
+            ids.append(add_target(999003, "pixiv_illust", str(10000 + i)))
+        add_target(999003, "bilibili_live", "7777")
+
+        real_sched = AsyncIOScheduler()
+        real_sched.start()
+        try:
+            monkeypatch.setattr(sched_mod, "scheduler", real_sched)
+
+            # 模拟两个老 Pixiv 任务原先以 300s 间隔、各自错峰运行，
+            # 以及一个 B站任务和一个 agent 每日任务
+            t0 = datetime.now() + timedelta(seconds=111)
+            t1 = datetime.now() + timedelta(seconds=222)
+            t_bili = datetime.now() + timedelta(seconds=25)
+            t_daily = datetime.now() + timedelta(seconds=500)
+
+            async def _fake_daily():
+                pass
+
+            from plugins.monitor.sources.bilibili_live import BilibiliLive
+
+            j0 = real_sched.add_job(
+                sched_mod.poll_source, "interval", seconds=300, jitter=60,
+                args=[PixivIllust("10000", 999003)],
+                id="pixiv/10000/999003", next_run_time=t0,
+            )
+            j1 = real_sched.add_job(
+                sched_mod.poll_source, "interval", seconds=300, jitter=60,
+                args=[PixivIllust("10001", 999003)],
+                id="pixiv/10001/999003", next_run_time=t1,
+            )
+            jb = real_sched.add_job(
+                sched_mod.poll_source, "interval", seconds=30, jitter=5,
+                args=[BilibiliLive("7777", 999003)],
+                id="bilibili/7777/999003", next_run_time=t_bili,
+            )
+            jd = real_sched.add_job(
+                _fake_daily, "interval", seconds=86400,
+                id="daily_999003", next_run_time=t_daily,
+            )
+            orig_next_0 = j0.next_run_time
+            orig_next_1 = j1.next_run_time
+            orig_next_b = jb.next_run_time
+            orig_next_d = jd.next_run_time
+
+            await sched_mod.reload_targets()
+
+            # 两个既有 Pixiv 任务同步升到 360s，且错峰时间纹丝不动
+            after_0 = real_sched.get_job("pixiv/10000/999003")
+            after_1 = real_sched.get_job("pixiv/10001/999003")
+            assert after_0.trigger.interval.total_seconds() == 360
+            assert after_1.trigger.interval.total_seconds() == 360
+            assert after_0.next_run_time == orig_next_0
+            assert after_1.next_run_time == orig_next_1
+            assert after_0.next_run_time != after_1.next_run_time
+
+            # 非 Pixiv 与 agent 任务完全不受影响
+            assert real_sched.get_job("bilibili/7777/999003").next_run_time == orig_next_b
+            assert real_sched.get_job("daily_999003").next_run_time == orig_next_d
+
+            # 删除 50 个 Pixiv 订阅 → 剩 10 个，间隔回落到 300s 且继续保留原错峰时间
+            for rid in ids[10:]:
+                remove_target(rid)
+            await sched_mod.reload_targets()
+
+            shrunk_0 = real_sched.get_job("pixiv/10000/999003")
+            assert shrunk_0.trigger.interval.total_seconds() == 300
+            assert shrunk_0.next_run_time == orig_next_0
+        finally:
+            real_sched.shutdown(wait=False)
+
 # ─── 批量并发下载 ──────────────────────────────────────────
 
 class TestDownloadMany:

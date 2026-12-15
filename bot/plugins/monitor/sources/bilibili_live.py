@@ -46,6 +46,7 @@ class BilibiliLive(SourceBase):
 
     async def fetch(self) -> list[Item]:
         """拉取 B站直播间当前状态"""
+        self.last_fetch_ok = False
         url = BILIBILI_LIVE_API.format(room_id=self.target_id)
         try:
             async with new_client(timeout=10) as client:
@@ -55,14 +56,17 @@ class BilibiliLive(SourceBase):
         except Exception:
             return []
 
-        if data.get("code") != 0:
+        if not isinstance(data, dict) or data.get("code") != 0:
             return []
 
-        room = data.get("data", {})
-        if not room:
+        room = data.get("data")
+        if not isinstance(room, dict) or not room or "live_status" not in room:
             return []
 
-        # live_status: 1=直播中, 0=未开播
+        # 拿到明确且结构完整的直播间状态（0=未开播 / 1=直播中 / 2=轮播）
+        self.last_fetch_ok = True
+
+        # live_status: 1=直播中, 0=未开播, 2=轮播
         live_status = room.get("live_status", 0)
         if live_status != 1:
             return []

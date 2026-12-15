@@ -31,6 +31,11 @@ class SourceBase(ABC):
     def __init__(self, target_id: str, group_id: int):
         self.target_id = target_id
         self.group_id = group_id
+        # 最近一次 fetch() 是否拿到了合法且可信的平台响应（fail-closed：
+        # 每次 fetch 入口先置 False，仅在确认拿到正常结构响应后置 True）。
+        # 直播源据此区分「确认未开播」与「网络/HTTP/接口异常导致的空列表」，
+        # 避免短时抖动被误判下播并在恢复后重复推送开播提醒。
+        self.last_fetch_ok: bool = False
 
     @property
     @abstractmethod

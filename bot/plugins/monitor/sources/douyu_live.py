@@ -82,6 +82,7 @@ class DouyuLive(SourceBase):
 
     async def fetch(self) -> list[Item]:
         """拉取斗鱼直播间状态"""
+        self.last_fetch_ok = False
         self._api_responded = False
         item = await self._fetch_official()
         if item is None and not self._api_responded:
@@ -171,9 +172,12 @@ class DouyuLive(SourceBase):
             self._api_responded = True
             return None
 
-        room = data.get("room", {})
-        if not room:
+        room = data.get("room") if isinstance(data, dict) else None
+        if not isinstance(room, dict) or not room or "show_status" not in room:
             return None
+
+        # 拿到官方 betard 的完整状态（含 show_status / rst），无论是否开播都属有效响应
+        self.last_fetch_ok = True
 
         # show_status: 1=直播中, 2=未开播
         if room.get("show_status") != 1:

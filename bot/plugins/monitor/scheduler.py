@@ -3,6 +3,7 @@
 from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 from nonebot import get_bot, logger as nb_logger
 
 from config import config
@@ -176,11 +177,18 @@ async def poll_source(source: SourceBase):
     is_live = source.source_type == "live"
 
     if not items:
-        # 直播源下播时更新状态，确保下次开播能检测到 off→on
+        # 直播源下播时更新状态，确保下次开播能检测到 off→on。
+        # 仅在本次抓取拿到合法响应（last_fetch_ok=True）时才推进下播计数；
+        # 网络波动 / HTTP 限流 / 接口异常返回空列表时冻结状态，避免恢复后重复推送。
         if is_live:
-            tracker = LiveStatusTracker(source.target_id, source.platform,
-                                         group_id=source.group_id)
-            tracker.check_and_update(is_living=False, title="")
+            if getattr(source, "last_fetch_ok", True):
+                tracker = LiveStatusTracker(source.target_id, source.platform,
+                                             group_id=source.group_id)
+                tracker.check_and_update(is_living=False, title="")
+            else:
+                nb_logger.debug(
+                    f"直播抓取失败，跳过下播计数 [{source.platform}/{source.target_id}]"
+                )
         return
 
     new_items = []
@@ -476,20 +484,21 @@ async def reload_targets():
     targets = list_targets()
     update_status(targets_total=len(targets), alive=True)
 
-    current_jobs = {job.id for job in scheduler.get_jobs()}
+    current_jobs = {job.id: job for job in scheduler.get_jobs()}
     pixiv_count = sum(1 for t in targets if t["platform"] == "pixiv_illust")
 
-    # 移除已删除的目标
+    # 新增目标 & 对已有 Pixiv 任务动态同步自适应间隔
     wanted_ids: set[str] = set()
+    rescheduled_pixiv = 0
     for t in targets:
         source = _make_source(t)
         if source is None:
             continue
         job_id = f"{source.platform}/{source.target_id}/{source.group_id}"
         wanted_ids.add(job_id)
+        interval = poll_interval_for(source, pixiv_count)
 
         if job_id not in current_jobs:
-            interval = poll_interval_for(source, pixiv_count)
             scheduler.add_job(
                 poll_source,
                 "interval",
@@ -507,6 +516,41 @@ async def reload_targets():
             nb_logger.info(
                 f"新增轮询任务 [{job_id}] 间隔 {interval}s（{NEW_TARGET_FIRST_POLL_DELAY}s 后先跑一次）"
             )
+        elif source.platform == "pixiv":
+            # Pixiv 订阅数变化会改变 pixiv_interval_for(pixiv_count)。
+            # 不用 reschedule_job() —— 它会把 next_run_time 重置成「现在 + 新间隔」，
+            # 导致几十个任务重新挤在同一时刻触发。改用 modify_job 保留原有错峰时间。
+            job = current_jobs[job_id]
+            trigger = getattr(job, "trigger", None)
+            cur_seconds = (
+                int(round(trigger.interval.total_seconds()))
+                if isinstance(trigger, IntervalTrigger)
+                else None
+            )
+            if cur_seconds != interval:
+                old_next = getattr(job, "next_run_time", None)
+                if old_next is None:
+                    spread = max(NEW_TARGET_FIRST_POLL_DELAY + 1, interval)
+                    old_next = datetime.now() + timedelta(
+                        seconds=random.uniform(NEW_TARGET_FIRST_POLL_DELAY, spread)
+                    )
+                new_trigger = IntervalTrigger(
+                    seconds=interval,
+                    jitter=jitter_for(source),
+                    timezone=getattr(scheduler, "timezone", None),
+                )
+                scheduler.modify_job(
+                    job_id,
+                    trigger=new_trigger,
+                    next_run_time=old_next,
+                )
+                rescheduled_pixiv += 1
+
+    if rescheduled_pixiv:
+        nb_logger.info(
+            f"Pixiv 订阅数变动 → 已同步调整 {rescheduled_pixiv} 个既有任务间隔为 "
+            f"{pixiv_interval_for(pixiv_count)}s（保留原错峰时间）"
+        )
 
     # 移除已删除的任务。
     # 注意：只处理本插件注册的轮询任务 —— 同一个 scheduler 上还挂着

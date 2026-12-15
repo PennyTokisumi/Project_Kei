@@ -2141,3 +2141,23 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
 - **测试**：更新 `test_command_bypass.py` / `test_help_lists.py`，新增 `tests/test_antigravity_gemini.py`（27 例）；全量 **401 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
 
 详细设计、POC 记录与验收清单见 [`GEMINI_COMMAND_MIGRATION.md`](GEMINI_COMMAND_MIGRATION.md)。
+
+## 35. v2.8.1 — 直播失败状态隔离 + Pixiv 动态间隔重排（2026-12-15）
+
+第二批前两项优化落地（共享 HTTP 连接池继续单独观察）：
+
+### 35.1 直播源「抓取失败 vs 确认下播」区分
+
+- **根因**：`BilibiliLive.fetch()` 和 `DouyuLive.fetch()` 遇到网络超时、HTTP 错误、`code != 0` 或空响应时与「确认未开播」一样返回 `[]`，导致开播期间短时波动超过 2 轮（1 分钟）就被 `LiveStatusTracker` 误判下播，恢复后重复推送开播提醒。
+- **改法（fail-closed，零破坏兼容）**：
+  - `SourceBase.__init__` 新增 `self.last_fetch_ok: bool = False`；
+  - `BilibiliLive.fetch()` 与 `DouyuLive.fetch()` 入口先重置 `False`，仅在拿到完整合法响应（B站 HTTP 200 且 `code == 0` 且含 `live_status`；斗鱼官方 betard 合法 JSON 且含 `show_status`）后才置 `True`；
+  - 保留异常时 `fetch() == []` 的既有契约（不破坏 `test_douyu_live.py`）；
+  - `scheduler.poll_source()` 在 `not items` 时仅当 `source.last_fetch_ok` 为 `True` 才调 `tracker.check_and_update(is_living=False)`。
+- **测试**：新增 `tests/test_live_fetch_status.py`（6 例），覆盖 B站/斗鱼异常 fail-closed 重置、`poll_source` 连续 3 次失败不触发误下播重推、确认下播后再次开播正常推送。
+
+### 35.2 `reload_targets()` 动态同步已有 Pixiv 任务间隔
+
+- `reload_targets()` 在 Pixiv 订阅数变动导致 `pixiv_interval_for(pixiv_count)` 变化时，对已有 Pixiv 任务调用 `scheduler.modify_job(job_id, trigger=IntervalTrigger(...), next_run_time=old_next)`，避免 `reschedule_job()` 重置 `next_run_time` 导致任务重新挤在同一时刻触发。
+- `tests/test_pixiv_illust.py` 新增 `TestReloadReschedulesPixivInterval`（用真实 `AsyncIOScheduler` 验证 60→10 订阅增删时老任务间隔 300→360→300 同步变化、原错峰时间纹丝不动、且不碰 B站与 `daily_*` 任务）。
+- 全量：**408 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。

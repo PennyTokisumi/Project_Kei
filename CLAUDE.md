@@ -75,7 +75,7 @@ Project_Kei/
 │       ├── bilibili.py    # 共享 headers（注入 Cookie）
 │       ├── db.py          # 全项目唯一 SQLite 连接入口
 │       └── wbi.py         # B站 WBI 签名
-├── tests/                 # pytest（401 个用例）
+├── tests/                 # pytest（408 个用例）
 │   ├── conftest.py        # mock nonebot + 每例独立临时库
 │   ├── test_bilibili_dynamic.py
 │   ├── test_dedup.py
@@ -147,7 +147,9 @@ QQ 拒绝 HTTP 图片，所有图片 URL 经 `_to_https()` 强制转换。
   `INSERT OR IGNORE` 幂等。**含 group_id ⇒ 多群各自独立去重**。
 - **直播**：`live_status` 表 + `LiveStatusTracker`，只在 off→on 时推送。
   `room_id` 存为 `{group_id}:{room_id}` 以支持多群独立追踪。
-  连续 2 次空结果才确认下播（`_OFFLINE_CONFIRM`），容错 API 抖动。
+  连续 2 次空结果才确认下播（`_OFFLINE_CONFIRM`），容错 API 抖动；且 `SourceBase.last_fetch_ok`
+  采用 fail-closed 机制（每次 `fetch()` 先置 `False`，仅合法响应置 `True`），接口异常返回空列表时
+  冻结直播状态不推进下播计数，避免网络波动恢复后重复推送开播。
 - **启动同步**：首次轮询用 `pub_ts > _startup_ts` 过滤重启前的旧动态，避免刷屏；
   其余静默 `mark_pushed`。
 - **推送顺序**：动态类**先 mark 后推送**，防止异常导致无限重推。
@@ -224,7 +226,7 @@ QQ 拒绝 HTTP 图片，所有图片 URL 经 `_to_https()` 强制转换。
 
 | 机制 | 位置 | 说明 |
 |---|---|---|
-| **间隔自适应** | `pixiv_interval_for()` | `max(pixiv_poll_interval, 订阅数 × PIXIV_MIN_SECONDS_PER_TARGET)`。<br>每个订阅平均占 6 秒 → 20 个以内仍是 300s，**100 个自动变 600s**，总速率恒定 |
+| **间隔自适应** | `pixiv_interval_for()` | `max(pixiv_poll_interval, 订阅数 × PIXIV_MIN_SECONDS_PER_TARGET)`。<br>每个订阅平均占 6 秒 → 20 个以内仍是 300s，**100 个自动变 600s**，总速率恒定；`reload_targets()` 同步用 `modify_job` 调整已有任务间隔并保留原 `next_run_time` 错峰 |
 | **启动错峰** | `start()` | 首轮 `next_run_time` 在 `[10s, interval]` 内随机，不再让所有任务都在「开机 + interval」同时触发 |
 | **抖动放大** | `jitter_for()` | Pixiv 用 60s（其他平台 5s），把请求摊开 |
 | **失败退避** | `PixivIllust._register_failure()` | 403/429 从 300s 起指数退避（封顶 1 小时），网络错误 60s 起。<br>日志会明确写「限流：HTTP 429，退避 600s（连续第 2 次）」 |
@@ -710,8 +712,8 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.8.0
-- **测试**：401 passed（2 skipped）
+- **版本**：v2.8.1
+- **测试**：408 passed（2 skipped）
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：31 条（锁定 8 / 可整理 23；下次启动会自动 seed 1 条 Gemini 搭档锁定记忆）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）

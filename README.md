@@ -235,7 +235,7 @@ Project_Kei/
 │       ├── admin/             # 群指令
 │       ├── llm_chat/          # 对话 / 记忆 / 人设 / 计价
 │       └── agent/             # Antigravity Gemini 集成 + 定时任务
-├── tests/                     # pytest（401 个用例）
+├── tests/                     # pytest（408 个用例）
 ├── data/                      # 运行时状态（gitignore）
 └── snowluma/                  # 协议框架（gitignore，需自行下载）
 ```
@@ -276,7 +276,7 @@ Project_Kei/
 
 ## 版本
 
-当前版本 **v2.8.0**，版本号唯一来源是 `bot/pyproject.toml`。
+当前版本 **v2.8.1**，版本号唯一来源是 `bot/pyproject.toml`。
 
 ```powershell
 # 跑测试
