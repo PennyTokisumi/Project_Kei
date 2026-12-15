@@ -28,8 +28,6 @@ from .database import (
 from .memory import memory
 from .persona import PERSONA_PROMPT
 from .utils import (
-    MAX_IMAGES_PER_MESSAGE,
-    extract_images,
     extract_text,
     extract_user_name,
     get_reply_text,
@@ -53,7 +51,7 @@ def _is_dup(event: GroupMessageEvent) -> bool:
 
 # ─── 消息缓冲区（P10 自由聊天批量处理）─────────────────
 
-_buffer: dict[int, list[dict]] = {}          # group_id → [{sender_name, msg_text, ev_time, images}]
+_buffer: dict[int, list[dict]] = {}          # group_id → [{sender_name, msg_text, ev_time}]
 _buffer_first_ts: dict[int, float] = {}       # 首条消息进入时间
 _buffer_tasks: dict[int, asyncio.Task] = {}
 _buffer_version: dict[int, int] = {}           # 版本号，防竞态
@@ -184,17 +182,9 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
     for m in msgs:
         memory.add_message(gid, m["sender_name"], m["msg_text"], m["ev_time"])
 
-    # 这一批里带图的（最多 3 张）一并交给模型看
-    batch_images: list[str] = []
-    for m in msgs:
-        for url in m.get("images", []):
-            if url not in batch_images:
-                batch_images.append(url)
-    batch_images = batch_images[-MAX_IMAGES_PER_MESSAGE:]
-
-    # 构建上下文（current_msg 为空串，build_context 不会添加占位条目）
+    # 构建上下文（current_msg 为空串，build_context 不会添加占位条目；不传图片）
     msgs_for_llm = memory.build_context(
-        gid, "", "群聊", msgs[-1]["ev_time"], images=batch_images,
+        gid, "", "群聊", msgs[-1]["ev_time"],
     )
     msgs_for_llm.append({
         "role": "system",
@@ -204,7 +194,7 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
             "只有你真的不想接或话题已结束时再 [PASS]。\n"
             "- 对其他群友默认沉默、别每句都接，仅在被提到或遇到真正感兴趣的话题"
             "（蔚蓝档案、ACG、编程、AI）且有话想说时再回。\n"
-            "- 不回复只输出 [PASS]。带图时你已能看到图片内容。"
+            "- 不回复只输出 [PASS]。"
             "可按需用 [SEP] 分段（最多 3 条），一句能说完就只发一条。"
         )
     })
@@ -978,9 +968,8 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
         return
     gid = event.group_id
     msg_text = extract_text(event)
-    images = extract_images(event)
-    # 纯视频 / 纯贴纸之类的消息既没文字也没图，没有可回复的内容
-    if not msg_text.strip() and not images:
+    # 纯图片 / 纯表情包 / 纯视频等无文字消息直接忽略
+    if not msg_text.strip():
         return
     sender_name = extract_user_name(event)
 
@@ -989,7 +978,7 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
     if reply_text:
         msg_text = f"[回应:\"{reply_text}\"] {msg_text}"
 
-    msgs = memory.build_context(gid, msg_text, sender_name, event.time, images=images)
+    msgs = memory.build_context(gid, msg_text, sender_name, event.time)
     memory.add_message(gid, sender_name, msg_text, event.time)
 
     msgs.append({
@@ -997,7 +986,6 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
         "content": (
             "请以 Kei 的身份回复。上下文中 assistant 角色是你的历史发言，避免重复。"
             "如果积压了多条用户消息，综合回复即可。"
-            "消息里带图片时，图片内容已经一起给你了，可以自然地聊到它。"
         )
     })
 
@@ -1029,8 +1017,7 @@ async def handle_free_chat(event: GroupMessageEvent, bot: Bot):
         return
     gid = event.group_id
     msg_text = extract_text(event)
-    images = extract_images(event)
-    if not msg_text.strip() and not images:
+    if not msg_text.strip():
         return
     sender_name = extract_user_name(event)
 
@@ -1051,7 +1038,6 @@ async def handle_free_chat(event: GroupMessageEvent, bot: Bot):
         "sender_name": sender_name,
         "msg_text": msg_text,
         "ev_time": event.time,
-        "images": images,
     })
 
     # 调度刷新

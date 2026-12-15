@@ -176,7 +176,11 @@ def _parse_forward_response(resp: dict) -> str:
 
 
 def extract_text(event: GroupMessageEvent) -> str:
-    """从 GroupMessageEvent 提取纯文本内容"""
+    """从 GroupMessageEvent 提取纯文本内容
+
+    图片/表情包段（seg.type == "image"）刻意忽略：
+    纯图/纯表情包消息会返回空串从而被上层直接跳过，图文混发则只保留文字部分。
+    """
     text_parts = []
     for seg in event.message:
         if seg.type == "text":
@@ -185,8 +189,6 @@ def extract_text(event: GroupMessageEvent) -> str:
             qq = seg.data.get("qq", "")
             if qq and qq != str(event.self_id):
                 text_parts.append(f"[@用户{qq}]")
-        elif seg.type == "image":
-            text_parts.append("[图片]")
         elif seg.type == "face":
             text_parts.append("[表情]")
     return "".join(text_parts)
