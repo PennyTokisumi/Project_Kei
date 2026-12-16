@@ -280,10 +280,11 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
         at_uid = tool_ctx.user_id if (tool_res.at_user and tool_ctx.user_id) else None
         if tool_res.direct:
             try:
-                await bot.send_group_msg(
-                    group_id=gid,
-                    message=_build_group_msg(tool_res.text, at_user_id=at_uid),
-                )
+                if not tool_res.already_sent:
+                    await bot.send_group_msg(
+                        group_id=gid,
+                        message=_build_group_msg(tool_res.text, at_user_id=at_uid),
+                    )
                 memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
                 memory.mark_spoke(gid)
             except Exception as e:
@@ -636,14 +637,11 @@ def _cache_rate_text(stat: dict) -> str:
     return f"缓存命中 {hit} / {total}（{hit / total * 100:.0f}%）"
 
 
-@llm_usage_cmd.handle()
-async def handle_llm_usage(event: GroupMessageEvent):
-    """查询今日 token 用量（仅 Sensei）"""
-    if str(event.user_id) != SENSEI_QQ:
-        await llm_usage_cmd.finish(Message(SENSEI_ONLY_MSG))
-
+def get_llm_usage_summary() -> str:
+    """汇总今日 / 昨日 / 累计 LLM Token 用量与估算费用（供 @Kei LLM 与 get_llm_usage 工具共用）"""
     from .database import get_usage_rows, get_usage_yesterday, get_usage_total
     from .pricing import format_cost, total_cost
+
     today = get_usage_today()
     yesterday = get_usage_yesterday()
     total = get_usage_total()
@@ -654,21 +652,28 @@ async def handle_llm_usage(event: GroupMessageEvent):
     cost_yesterday = total_cost(get_usage_rows("yesterday"))
     cost_total = total_cost(get_usage_rows("total"))
 
+    return (
+        f"  [今日] 调用 {today['calls']} 次"
+        f" | {today['prompt'] + today['completion']:,} tokens"
+        f" | {format_cost(cost_today)}\n"
+        f"    {_cache_rate_text(today)}\n"
+        f"  [昨日] 调用 {yesterday['calls']} 次"
+        f" | {yesterday['prompt'] + yesterday['completion']:,} tokens"
+        f" | {format_cost(cost_yesterday)}\n"
+        f"  [累计] 调用 {total['calls']} 次"
+        f" | {total['prompt'] + total['completion']:,} tokens"
+        f" | {format_cost(cost_total)}"
+    )
+
+
+@llm_usage_cmd.handle()
+async def handle_llm_usage(event: GroupMessageEvent):
+    """查询今日 token 用量（仅 Sensei）"""
+    if str(event.user_id) != SENSEI_QQ:
+        await llm_usage_cmd.finish(Message(SENSEI_ONLY_MSG))
+
     await llm_usage_cmd.finish(
-        Message(
-            f"\nSensei，以下是 LLM Token 用量。\n"
-            f"\n"
-            f"  [今日] 调用 {today['calls']} 次"
-            f" | {today['prompt'] + today['completion']:,} tokens"
-            f" | {format_cost(cost_today)}\n"
-            f"    {_cache_rate_text(today)}\n"
-            f"  [昨日] 调用 {yesterday['calls']} 次"
-            f" | {yesterday['prompt'] + yesterday['completion']:,} tokens"
-            f" | {format_cost(cost_yesterday)}\n"
-            f"  [累计] 调用 {total['calls']} 次"
-            f" | {total['prompt'] + total['completion']:,} tokens"
-            f" | {format_cost(cost_total)}"
-        ),
+        Message(f"\nSensei，以下是 LLM Token 用量。\n\n{get_llm_usage_summary()}"),
         at_sender=True,
     )
 
@@ -1114,6 +1119,8 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
         if tool_res.direct:
             memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
             memory.mark_spoke(gid)
+            if tool_res.already_sent:
+                await llm_at_handler.finish()
             await llm_at_handler.finish(Message(f"\n{tool_res.text}"), at_sender=True)
         relay_text = await _relay_tool_result(msgs, tool_call, tool_res)
         relay_segs = _split_reply(relay_text) or [relay_text]

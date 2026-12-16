@@ -127,25 +127,20 @@ async def handle_add(event: GroupMessageEvent):
     await reload_targets()
 
 
-@list_cmd.handle()
-async def handle_list(event: GroupMessageEvent):
-    """列出本群监测目标（**不含 Pixiv**，Pixiv 走 pixivlist）"""
-    group_id = event.group_id
+def get_list_text(group_id: int) -> str:
+    """生成本群 B站/斗鱼 监测列表文本（供 @Kei list 与 list_monitors 工具共用）"""
+    all_t = list_targets()
     targets = [
-        t for t in list_targets()
+        t for t in all_t
         if t["group_id"] == group_id and t["platform"] != "pixiv_illust"
     ]
-
     pixiv_total = sum(
-        1 for t in list_targets()
+        1 for t in all_t
         if t["group_id"] == group_id and t["platform"] == "pixiv_illust"
     )
 
     if not targets and not pixiv_total:
-        await list_cmd.finish(
-            Message("\nSensei，目前暂无监测目标。"),
-            at_sender=True,
-        )
+        return "\nSensei，目前暂无监测目标。"
 
     lines = ["\nSensei，以下是正在监测的目标。"]
     for idx, t in enumerate(targets, 1):
@@ -155,8 +150,7 @@ async def handle_list(event: GroupMessageEvent):
             display = f"{name} ({tid})"
         else:
             display = tid
-        plat = t['platform']
-        # 平台简称
+        plat = t["platform"]
         plat_short = PLATFORM_SHORT_NAMES.get(plat, plat)
         lines.append(f"  {idx}. [{plat_short}] {display}")
 
@@ -164,8 +158,14 @@ async def handle_list(event: GroupMessageEvent):
         lines.append("")
         lines.append(f"另有 {pixiv_total} 个 Pixiv 订阅，用 pixivlist 查看。")
 
+    return "\n".join(lines)
+
+
+@list_cmd.handle()
+async def handle_list(event: GroupMessageEvent):
+    """列出本群监测目标（**不含 Pixiv**，Pixiv 走 pixivlist）"""
     await list_cmd.finish(
-        Message("\n".join(lines)),
+        Message(get_list_text(event.group_id)),
         at_sender=True,
     )
 
@@ -202,44 +202,31 @@ def paginate_pixiv(targets: list[dict], page: int,
     }
 
 
-@pixivlist_cmd.handle()
-async def handle_pixivlist(event: GroupMessageEvent, bot: Bot):
-    """Pixiv 订阅列表，合并转发 + 分页
+async def send_pixiv_list_page(
+    group_id: int,
+    bot: Bot,
+    page: int = 1,
+) -> tuple[bool, str, int]:
+    """发送本群 Pixiv 订阅指定页（优先单层 QQ 合并转发卡片，失败回退文本）
 
-    不带参数 = 第 1 页；每页 50 个；排序按添加顺序（id 升序）——
-    这样新增订阅只追加到末尾，前面的页永远稳定。
+    返回 `(sent_forward, text_payload, total_pages)`：
+    - 若已通过合并转发直接发出，`sent_forward=True`；
+    - 若空列表、页码越界或转发失败需文本回复，`sent_forward=False`，`text_payload` 为文本内容。
     """
-    group_id = event.group_id
-    text = event.get_plaintext().strip()
-    parts = text.split()
-
-    page = 1
-    if len(parts) >= 2:
-        if not parts[1].isdigit():
-            await pixivlist_cmd.finish(
-                Message("格式: pixivlist [页码]\n例如 pixivlist 2"),
-                at_sender=True,
-            )
-        page = int(parts[1])
-
     targets = [
         t for t in list_targets()
         if t["group_id"] == group_id and t["platform"] == "pixiv_illust"
     ]
-
     info = paginate_pixiv(targets, page)
 
     if info.get("empty"):
-        await pixivlist_cmd.finish(
-            Message("\nSensei，本群还没有 Pixiv 订阅。\n用 add pixiv <画师UID> 添加。"),
-            at_sender=True,
-        )
+        return False, "Sensei，本群还没有 Pixiv 订阅。\n用 add pixiv <画师UID> 添加。", 0
 
     if not info["ok"]:
-        await pixivlist_cmd.finish(
-            Message(f"\n页码超出范围。共 {info['pages']} 页"
-                    f"（{info['total']} 个订阅），请用 1 ~ {info['pages']}。"),
-            at_sender=True,
+        return (
+            False,
+            f"页码超出范围。共 {info['pages']} 页（{info['total']} 个订阅），请用 1 ~ {info['pages']}。",
+            info["pages"],
         )
 
     lines = [f"Pixiv 订阅  {info['start']}–{info['end']} / 共 {info['total']}"]
@@ -278,9 +265,33 @@ async def handle_pixivlist(event: GroupMessageEvent, bot: Bot):
             messages=[node],
             **preview,
         )
+        return True, body, info["pages"]
     except Exception as e:
-        # 合并转发失败就退回普通文本，别让列表直接发不出来
         nb_logger.warning(f"pixivlist 合并转发失败，回退文本: {e!r}")
+        return False, body, info["pages"]
+
+
+@pixivlist_cmd.handle()
+async def handle_pixivlist(event: GroupMessageEvent, bot: Bot):
+    """Pixiv 订阅列表，合并转发 + 分页
+
+    不带参数 = 第 1 页；每页 50 个；排序按添加顺序（id 升序）——
+    这样新增订阅只追加到末尾，前面的页永远稳定。
+    """
+    text = event.get_plaintext().strip()
+    parts = text.split()
+
+    page = 1
+    if len(parts) >= 2:
+        if not parts[1].isdigit():
+            await pixivlist_cmd.finish(
+                Message("格式: pixivlist [页码]\n例如 pixivlist 2"),
+                at_sender=True,
+            )
+        page = int(parts[1])
+
+    sent_forward, body, _ = await send_pixiv_list_page(event.group_id, bot, page=page)
+    if not sent_forward:
         await pixivlist_cmd.finish(Message("\n" + body), at_sender=True)
 
     await pixivlist_cmd.finish()
@@ -436,16 +447,14 @@ STATUS_MSGS = [
     "自分の身体を持つのは……不便なことでもあるんですね……\n拥有自己的身体……也有不方便的地方呢……",
 ]
 
-@status_cmd.handle()
-async def handle_status(event: GroupMessageEvent):
-    """查看机器人运行状态"""
+def get_status_text(group_id: int) -> str:
+    """生成系统运行状态文本（供 @Kei status 与 get_status 工具共用）"""
     import time as _time
     from ..monitor import _startup_time
 
     all_targets = list_targets()
-    group_targets = [t for t in all_targets if t["group_id"] == event.group_id]
+    group_targets = [t for t in all_targets if t["group_id"] == group_id]
 
-    # 运行时长
     if _startup_time is None:
         uptime = "刚刚启动"
     else:
@@ -469,8 +478,14 @@ async def handle_status(event: GroupMessageEvent):
         "",
         random.choice(STATUS_MSGS),
     ]
+    return "\n".join(lines)
+
+
+@status_cmd.handle()
+async def handle_status(event: GroupMessageEvent):
+    """查看机器人运行状态"""
     await status_cmd.finish(
-        Message("\n".join(lines)),
+        Message(get_status_text(event.group_id)),
         at_sender=True,
     )
 

@@ -291,3 +291,136 @@ class TestFlushBufferToolIntegration:
             _buffer_first_ts.pop(gid, None)
             _buffer_version.pop(gid, None)
             _short_term.clear()
+
+
+class TestBatch2Tools:
+    """Batch 2 工具：get_status / get_balance / get_llm_usage / list_monitors"""
+
+    def test_get_status_is_public_and_direct(self):
+        from plugins.monitor.database import init_db
+
+        init_db()
+        pub_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=False)}
+        assert "get_status" in pub_names
+
+        res = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "get_status", "arguments": "{}"}},
+                _ctx(is_sensei=False, user_id=123456),
+            )
+        )
+        assert res is not None
+        assert res.direct is True
+        assert "系统内核: v" in res.text
+
+    def test_get_balance_and_llm_usage_are_sensei_only(self, monkeypatch):
+        from types import SimpleNamespace
+        from plugins.monitor import balance as bal_mod
+
+        pub_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=False)}
+        sen_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=True)}
+        assert "get_balance" not in pub_names
+        assert "get_llm_usage" not in pub_names
+        assert "get_balance" in sen_names
+        assert "get_llm_usage" in sen_names
+
+        async def _fake_fetch_balance():
+            return SimpleNamespace(total=42.5, topped_up=40.0, granted=2.5, is_available=True)
+
+        monkeypatch.setattr(bal_mod, "fetch_balance", _fake_fetch_balance)
+
+        # 非 Sensei 硬拦截
+        assert asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "get_balance", "arguments": "{}"}},
+                _ctx(is_sensei=False, user_id=123456),
+            )
+        ) is None
+
+        # Sensei 正常拿到精确数字，且为回灌模式
+        res_bal = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "get_balance", "arguments": "{}"}},
+                _ctx(is_sensei=True),
+            )
+        )
+        assert res_bal is not None
+        assert res_bal.direct is False
+        assert "¥42.50" in res_bal.text
+
+        init_llm_db()
+        res_usage = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "get_llm_usage", "arguments": "{}"}},
+                _ctx(is_sensei=True),
+            )
+        )
+        assert res_usage is not None
+        assert res_usage.direct is False
+        assert "[今日]" in res_usage.text and "[累计]" in res_usage.text
+
+    def test_list_monitors_pixiv_all_pages_sends_sequential_flat_forwards(self, monkeypatch):
+        """问 Pixiv 全部画师 → 依次直出全部页数的单层合并转发卡片，不嵌套"""
+        from plugins.admin import commands as admin_cmd_mod
+
+        gid = 795185048
+        # 构造 120 个 Pixiv 订阅（50/页 → 共 3 页）+ 1 个 B站直播
+        fake_targets = [
+            {"group_id": gid, "platform": "bilibili_live", "target_id": "100", "target_name": "测试主播"}
+        ] + [
+            {"group_id": gid, "platform": "pixiv_illust", "target_id": str(i), "target_name": f"画师{i}"}
+            for i in range(1, 121)
+        ]
+        monkeypatch.setattr(admin_cmd_mod, "list_targets", lambda: fake_targets)
+
+        async def _no_sleep(_):
+            return None
+
+        monkeypatch.setattr(tools_mod.asyncio, "sleep", _no_sleep)
+
+        forward_calls: list[dict] = []
+        text_calls: list[str] = []
+
+        class _FakeBot:
+            self_id = 3246711597
+
+            async def call_api(self, api: str, **kwargs):
+                assert api == "send_group_forward_msg"
+                forward_calls.append(kwargs)
+                return {"message_id": len(forward_calls)}
+
+            async def send_group_msg(self, group_id: int, message):
+                text_calls.append(str(message))
+
+        ctx = ToolContext(
+            group_id=gid,
+            user_id=823262716,
+            is_sensei=True,
+            sender_name="QQ823262716(老师)",
+            bot=_FakeBot(),
+        )
+        res = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "list_monitors", "arguments": '{"kind": "pixiv", "all_pages": true}'}},
+                ctx,
+            )
+        )
+        assert res is not None
+        assert res.direct is True
+        assert res.already_sent is True
+        assert len(forward_calls) == 3
+        assert [c["news"][0]["text"] for c in forward_calls] == ["第 1/3 页", "第 2/3 页", "第 3/3 页"]
+        assert text_calls == []
+
+        # 再测 kind="all", page=1：1 条平级普通文本 + 1 张单层 Pixiv 转发卡片
+        forward_calls.clear()
+        res_all = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "list_monitors", "arguments": '{"kind": "all", "page": 1}'}},
+                ctx,
+            )
+        )
+        assert res_all is not None and res_all.already_sent is True
+        assert len(text_calls) == 1
+        assert len(forward_calls) == 1
+        assert forward_calls[0]["news"][0]["text"] == "第 1/3 页"

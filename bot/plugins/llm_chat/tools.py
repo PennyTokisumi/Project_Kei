@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -39,6 +40,7 @@ class ToolResult:
     direct: bool = True
     memory_summary: str = ""
     at_user: bool = False          # True 时在自由聊确认/发送时也会先 @ 触发该工具的发言人
+    already_sent: bool = False     # True 时表示工具内部已直接发送消息（如合并转发卡片），调用方无需重发
     handled: bool = True
 
 
@@ -274,6 +276,243 @@ register_tool(
             "additionalProperties": False,
         },
         handler=_handle_set_reminder,
+        sensei_only=False,
+    )
+)
+
+
+async def _handle_get_status(args: dict[str, Any], ctx: ToolContext) -> ToolResult:  # noqa: ARG001
+    """复用 admin/commands.py 的系统运行状态文本（直出）"""
+    from ..admin.commands import get_status_text
+
+    return ToolResult(
+        text=get_status_text(ctx.group_id).strip(),
+        direct=True,
+        memory_summary="[已发送系统运行状态]",
+    )
+
+
+register_tool(
+    ToolSpec(
+        name="get_status",
+        description=(
+            "查看 Kei 当前的内核版本、总监测目标数、本群目标数与已运行时长（等价于 @Kei status）。"
+            "仅当用户明确询问系统运行状态、版本号、运行了多久或总监测数量时调用。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        handler=_handle_get_status,
+        sensei_only=False,
+    )
+)
+
+
+async def _handle_get_balance(args: dict[str, Any], ctx: ToolContext) -> ToolResult:  # noqa: ARG001
+    """实时查询 DeepSeek 账户余额（仅 Sensei，回灌由 Kei 自然汇报）"""
+    from config import config
+    from ..monitor.balance import fetch_balance
+
+    snap = await fetch_balance()
+    if snap is None:
+        return ToolResult(
+            text="余额查询失败（可能是 API Key 未配置、当前供应商不是 DeepSeek，或网络不通）。",
+            direct=False,
+        )
+
+    status_str = "正常" if snap.is_available else "额度已耗尽"
+    summary = (
+        f"DeepSeek 账户实时余额：当前总余额 ¥{snap.total:.2f}"
+        f"（充值额度 ¥{snap.topped_up:.2f}，赠送额度 ¥{snap.granted:.2f}），"
+        f"可用状态：{status_str}；提醒阈值：低余额 ¥{config.balance_low_threshold:.2f} / "
+        f"严重 ¥{config.balance_critical_threshold:.2f}。"
+        "请用 Kei 的自然语气向老师汇报，务必保留精确金额数字。"
+    )
+    return ToolResult(text=summary, direct=False)
+
+
+register_tool(
+    ToolSpec(
+        name="get_balance",
+        description=(
+            "实时查询 DeepSeek API 账户余额、充值与赠送额度及预警阈值（等价于 @Kei balance，仅 Sensei）。"
+            "仅当老师明确询问 DeepSeek 余额、还剩多少钱、有没有欠费时调用。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        handler=_handle_get_balance,
+        sensei_only=True,
+    )
+)
+
+
+async def _handle_get_llm_usage(args: dict[str, Any], ctx: ToolContext) -> ToolResult:  # noqa: ARG001
+    """查询今日/昨日/累计 LLM Token 用量与估算费用（仅 Sensei，回灌由 Kei 自然汇报）"""
+    from . import get_llm_usage_summary
+
+    return ToolResult(
+        text=(
+            f"{get_llm_usage_summary()}\n"
+            "请用 Kei 的自然语气向老师汇报上述今日/昨日/累计调用次数、token 与费用，保留准确数字。"
+        ),
+        direct=False,
+    )
+
+
+register_tool(
+    ToolSpec(
+        name="get_llm_usage",
+        description=(
+            "查询今日、昨日与累计的 LLM 调用次数、token 用量、缓存命中率与估算费用（等价于 @Kei LLM，仅 Sensei）。"
+            "仅当老师明确询问今天/昨天/总共花了多少 token、调用了几次、花了多少钱时调用。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        handler=_handle_get_llm_usage,
+        sensei_only=True,
+    )
+)
+
+
+MAX_PIXIV_ALL_PAGES = 5
+
+
+async def _handle_list_monitors(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """直出本群监测列表：live 发普通文本，pixiv 发单层 QQ 合并转发卡片（支持全部页依次直出），绝不嵌套"""
+    from nonebot.adapters.onebot.v11 import Message
+    from ..admin.commands import get_list_text, send_pixiv_list_page
+
+    kind = str(args.get("kind") or "live").strip().lower()
+    if kind not in ("live", "pixiv", "all"):
+        kind = "live"
+    try:
+        page = max(1, int(args.get("page") or 1))
+    except (TypeError, ValueError):
+        page = 1
+    all_pages = bool(args.get("all_pages", False))
+
+    if kind == "live":
+        return ToolResult(
+            text=get_list_text(ctx.group_id).strip(),
+            direct=True,
+            memory_summary="[已发送本群 B站/斗鱼 监测列表]",
+        )
+
+    # kind 为 pixiv 或 all：若需要依次发送合并转发卡片，直接通过 bot 发送避免二次包装
+    sent_any_via_bot = False
+    fallback_texts: list[str] = []
+
+    if kind == "all":
+        live_text = get_list_text(ctx.group_id).strip()
+        if ctx.bot is not None:
+            await ctx.bot.send_group_msg(group_id=ctx.group_id, message=Message(live_text))
+            sent_any_via_bot = True
+        else:
+            fallback_texts.append(live_text)
+
+    if ctx.bot is None:
+        return ToolResult(
+            text="\n\n".join(fallback_texts) or "当前无法获取 Pixiv 订阅卡片。",
+            direct=True,
+            memory_summary="[已发送本群监测列表]",
+        )
+
+    if all_pages:
+        sent_fwd, body, total_pages = await send_pixiv_list_page(ctx.group_id, ctx.bot, page=1)
+        if not sent_fwd:
+            await ctx.bot.send_group_msg(group_id=ctx.group_id, message=Message(body))
+        sent_any_via_bot = True
+        if total_pages > 1:
+            end_page = min(total_pages, MAX_PIXIV_ALL_PAGES)
+            for p in range(2, end_page + 1):
+                await asyncio.sleep(0.5)
+                sf, b, _ = await send_pixiv_list_page(ctx.group_id, ctx.bot, page=p)
+                if not sf:
+                    await ctx.bot.send_group_msg(group_id=ctx.group_id, message=Message(b))
+            if total_pages > MAX_PIXIV_ALL_PAGES:
+                await ctx.bot.send_group_msg(
+                    group_id=ctx.group_id,
+                    message=Message(
+                        f"已连续发出前 {MAX_PIXIV_ALL_PAGES} 页（共 {total_pages} 页），"
+                        f"剩余页可用 @Kei pixivlist {MAX_PIXIV_ALL_PAGES + 1} 查看。"
+                    ),
+                )
+        summary = f"[已依次发送本群 Pixiv 订阅列表全部 {min(total_pages, MAX_PIXIV_ALL_PAGES) or 1} 页]"
+        if kind == "all":
+            summary = f"[已发送本群 B站/斗鱼 列表及 Pixiv 全部 {min(total_pages, MAX_PIXIV_ALL_PAGES) or 1} 页]"
+        return ToolResult(
+            text=summary,
+            direct=True,
+            already_sent=sent_any_via_bot,
+            memory_summary=summary,
+        )
+
+    # 单页 pixiv
+    sent_fwd, body, total_pages = await send_pixiv_list_page(ctx.group_id, ctx.bot, page=page)
+    if sent_fwd:
+        summary = f"[已发送本群 Pixiv 订阅第 {page}/{total_pages} 页合并转发卡片]"
+        if kind == "all":
+            summary = f"[已发送本群 B站/斗鱼 列表及 Pixiv 第 {page}/{total_pages} 页]"
+        return ToolResult(
+            text=summary,
+            direct=True,
+            already_sent=True,
+            memory_summary=summary,
+        )
+    if sent_any_via_bot:
+        await ctx.bot.send_group_msg(group_id=ctx.group_id, message=Message(body))
+        return ToolResult(
+            text=body,
+            direct=True,
+            already_sent=True,
+            memory_summary="[已发送本群监测列表]",
+        )
+    return ToolResult(
+        text=body,
+        direct=True,
+        memory_summary=f"[已发送本群 Pixiv 订阅第 {page} 页]",
+    )
+
+
+register_tool(
+    ToolSpec(
+        name="list_monitors",
+        description=(
+            "查看本群正在监测的 B站/斗鱼 列表或 Pixiv 画师订阅列表（等价于 @Kei list 与 @Kei pixivlist）。"
+            "用户问监测了哪些主播/B站/斗鱼 → kind='live'；"
+            "用户问关注了哪些 Pixiv 画师 → kind='pixiv'（要求看「全部 / 全都发出来」时设 all_pages=true，"
+            "要求看第 N 页时设 page=N）；"
+            "用户问所有监测列表（既要直播/动态又要 Pixiv）→ kind='all'。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["live", "pixiv", "all"],
+                    "description": "'live'=B站/斗鱼列表；'pixiv'=Pixiv画师列表；'all'=两者都要。",
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "Pixiv 页码（从 1 开始，默认 1；all_pages=true 时忽略）。",
+                },
+                "all_pages": {
+                    "type": "boolean",
+                    "description": "用户明确要求查看「全部」Pixiv 画师时设为 true，会依次直出全部页数。",
+                },
+            },
+            "required": ["kind"],
+            "additionalProperties": False,
+        },
+        handler=_handle_list_monitors,
         sensei_only=False,
     )
 )
