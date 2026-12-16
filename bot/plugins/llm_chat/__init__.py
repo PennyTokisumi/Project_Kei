@@ -529,15 +529,23 @@ def _looks_like_command(text: str) -> bool:
     return any(low.startswith(p.lower()) for p in COMMAND_PREFIXES)
 
 
-def _llm_on_rule(event: GroupMessageEvent) -> bool:
+def _llm_enabled_rule(event: GroupMessageEvent) -> bool:
+    """检查当前群是否已开启 LLM（供不带 @ 的自由聊使用，不拦截 kei/llm 等英文开头）"""
     if not event.group_id:
         return False
     if event.user_id == event.self_id:
         return False
-    # 指令一律不交给 LLM —— 不依赖「上游调了 finish」这个隐式前提
+    return get_setting(f"llm_enabled_{event.group_id}", "0") == "1"
+
+
+def _llm_on_rule(event: GroupMessageEvent) -> bool:
+    """@Kei 入口规则：在开启 LLM 的前提下，指令前缀一律不交给 LLM"""
+    if not _llm_enabled_rule(event):
+        return False
+    # 所有显式指令都要求 @Kei（to_me()），因此只在 @Kei 入口做指令硬闸门
     if _looks_like_command(event.get_plaintext()):
         return False
-    return get_setting(f"llm_enabled_{event.group_id}", "0") == "1"
+    return True
 
 llm_at_handler = on_message(rule=to_me() & Rule(_llm_on_rule), priority=6, block=True)
 
@@ -553,7 +561,7 @@ def _no_at_rule(event: GroupMessageEvent) -> bool:
             return False
     return True
 
-free_chat = on_message(rule=Rule(_no_at_rule) & Rule(_llm_on_rule), priority=10)
+free_chat = on_message(rule=Rule(_no_at_rule) & Rule(_llm_enabled_rule), priority=10)
 
 
 # ══════════════════════════════════════════════════════

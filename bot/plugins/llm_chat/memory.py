@@ -35,13 +35,21 @@ COOLDOWN_SECONDS = 3
 
 
 def _insert_sorted(dq: deque, item: tuple):
-    """按 ev_time 升序插入，保持时间顺序；超 maxlen 时淘汰最旧的"""
+    """按 ev_time 升序插入，保持时间顺序；满 maxlen 时先淘汰最旧的再插入
+
+    Python 的定长 deque 在满容时调用 `dq.insert()` 会直接抛
+    `IndexError: deque already at its maximum size`，必须先 `popleft()` 腾位。
+    """
     t = item[0]
     for i, existing in enumerate(dq):
         if t < existing[0]:
-            dq.insert(i, item)
-            if len(dq) > dq.maxlen:
+            if dq.maxlen is not None and len(dq) >= dq.maxlen:
+                if i == 0:
+                    # 比队列里最老的消息还早，直接丢弃，不挤掉更新的上下文
+                    return
                 dq.popleft()
+                i -= 1
+            dq.insert(i, item)
             return
     dq.append(item)  # append 自动遵守 maxlen
 
@@ -71,7 +79,8 @@ class MemoryManager:
         """记录用户消息（按群，按事件时间排序插入）"""
         if group_id not in _short_term:
             _short_term[group_id] = deque(maxlen=SHORT_TERM_LIMIT)
-        _insert_sorted(_short_term[group_id], (ev_time, "user", f"{sender}: {content}"))
+        t = ev_time if ev_time > 0 else int(time.time())
+        _insert_sorted(_short_term[group_id], (t, "user", f"{sender}: {content}"))
         save_short_term(group_id, "user", sender, content)
 
     @classmethod

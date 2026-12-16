@@ -122,3 +122,60 @@ class TestShortTermTail:
         assert [p["image_url"]["url"] for p in last["content"][1:]] == images
         # 历史消息（含环境块、记忆块）仍为字符串
         assert all(isinstance(m["content"], str) for m in messages[:-1])
+
+
+class TestInsertSortedFullDeque:
+    """回归：满 20 条定长 deque 中乱序插入不能抛 IndexError"""
+
+    def test_insert_before_tail_on_full_deque(self):
+        from collections import deque
+        from plugins.llm_chat.memory import _insert_sorted
+
+        dq = deque(maxlen=5)
+        for t in (100, 102, 104, 106, 110):
+            _insert_sorted(dq, (t, "user", f"m{t}"))
+
+        # 典型场景：用户消息 ev_time=108 晚到，早于 Kei 回复时间 110
+        _insert_sorted(dq, (108, "user", "m108"))
+        assert [item[0] for item in dq] == [102, 104, 106, 108, 110]
+
+    def test_insert_in_middle_on_full_deque(self):
+        from collections import deque
+        from plugins.llm_chat.memory import _insert_sorted
+
+        dq = deque(maxlen=4)
+        for t in (10, 20, 30, 40):
+            _insert_sorted(dq, (t, "user", f"m{t}"))
+
+        _insert_sorted(dq, (15, "user", "m15"))
+        assert [item[0] for item in dq] == [15, 20, 30, 40]
+
+    def test_insert_older_than_oldest_on_full_deque_is_ignored(self):
+        from collections import deque
+        from plugins.llm_chat.memory import _insert_sorted
+
+        dq = deque(maxlen=4)
+        for t in (10, 20, 30, 40):
+            _insert_sorted(dq, (t, "user", f"m{t}"))
+
+        _insert_sorted(dq, (5, "user", "m5"))
+        assert [item[0] for item in dq] == [10, 20, 30, 40]
+
+    def test_add_message_out_of_order_when_short_term_full(self, llm_db):
+        from plugins.llm_chat.memory import SHORT_TERM_LIMIT
+
+        # 填满 20 条，最后一条模拟 Kei 用稍新时间戳回复
+        for i in range(SHORT_TERM_LIMIT - 1):
+            MemoryManager.add_message(GROUP_ID, "老师", f"msg-{i}", ev_time=1000 + i * 2)
+        _short_term[GROUP_ID].append((2000, "assistant", "Kei回复"))
+        assert len(_short_term[GROUP_ID]) == SHORT_TERM_LIMIT
+
+        # 迟到但时间戳早于 2000 的用户消息不应抛 IndexError
+        MemoryManager.add_message(GROUP_ID, "老师", "我觉得哈基米不会这么说", ev_time=1999)
+        assert len(_short_term[GROUP_ID]) == SHORT_TERM_LIMIT
+        assert _short_term[GROUP_ID][-2][2] == "老师: 我觉得哈基米不会这么说"
+        assert _short_term[GROUP_ID][-1][2] == "Kei回复"
+
+        # 缺省 ev_time=0 应自动取当前时间而非被当作 1970 年丢弃
+        MemoryManager.add_message(GROUP_ID, "老师", "无时间戳消息")
+        assert _short_term[GROUP_ID][-1][2] == "老师: 无时间戳消息"

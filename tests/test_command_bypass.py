@@ -84,3 +84,58 @@ class TestLooksLikeCommand:
         expected = not text.startswith("今天") and not text.startswith("你觉得") \
             and not text.startswith("提醒我")
         assert _looks_like_command(text) is expected
+
+
+class TestFreeChatVsAtCommandRule:
+    """不带 @ 的自由聊不得拦截以 kei/llm/gemini/help 等英文开头的自然语言"""
+
+    @staticmethod
+    def _fake_event(text: str, group_id: int = 999001, user_id: int = 12345, self_id: int = 99999):
+        class _FakeEvent:
+            def __init__(self):
+                self.group_id = group_id
+                self.user_id = user_id
+                self.self_id = self_id
+                self._text = text
+
+            def get_plaintext(self):
+                return self._text
+
+        return _FakeEvent()
+
+    @pytest.mark.parametrize("text", [
+        "kei 查一下余额",
+        "Kei 你在吗",
+        "llm使用量呢",
+        "gemini 帮我看看",
+        "help 我一下",
+        "status 怎么样",
+        "list 看看",
+    ])
+    def test_free_chat_allows_english_callouts_while_at_gates_them(self, text):
+        from plugins.llm_chat import _llm_enabled_rule, _llm_on_rule
+        from plugins.monitor.database import init_db, set_setting
+
+        init_db()
+        gid = 999001
+        set_setting(f"llm_enabled_{gid}", "1")
+        ev = self._fake_event(text, group_id=gid)
+
+        # 不带 @ 的 free_chat 用 _llm_enabled_rule：正常放行给 LLM
+        assert _llm_enabled_rule(ev) is True
+        # 带 @ 的 llm_at_handler 用 _llm_on_rule：仍拦截显式指令前缀
+        assert _llm_on_rule(ev) is False
+
+    def test_llm_enabled_rule_respects_disabled_and_self(self):
+        from plugins.llm_chat import _llm_enabled_rule
+        from plugins.monitor.database import init_db, set_setting
+
+        init_db()
+        gid = 999002
+        set_setting(f"llm_enabled_{gid}", "0")
+        assert _llm_enabled_rule(self._fake_event("kei 你好", group_id=gid)) is False
+
+        set_setting(f"llm_enabled_{gid}", "1")
+        assert _llm_enabled_rule(
+            self._fake_event("kei 你好", group_id=gid, user_id=99999, self_id=99999)
+        ) is False
