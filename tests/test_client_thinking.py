@@ -93,6 +93,12 @@ class TestBuildPayload:
         assert p["tools"] == tools
         assert p["tool_choice"] == "auto"
 
+    def test_tool_choice_override_for_relay_cache(self):
+        tools = [{"type": "function", "function": {"name": "x"}}]
+        p = self._client()._build_payload([], 0.7, 512, tools, False, "low", tool_choice="none")
+        assert p["tools"] == tools
+        assert p["tool_choice"] == "none"
+
     def test_gemini_gets_neither_thinking_field(self):
         """Gemini 的 OpenAI 兼容层不认这些字段"""
         p = self._client(gemini=True)._build_payload([], 0.7, 512, None, True, "high")

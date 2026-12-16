@@ -368,7 +368,10 @@ async def run_gemini_task(
         return False, "LLM 服务未配置，无法联系 Gemini。"
 
     # 1. Kei 用严肃认真的工作口吻把任务转达给 Gemini
-    msgs = mem_mgr.build_context(group_id, task, sender_name, ev_time)
+    # log_user_msg=False 时用户原话已由上层写进短期记忆，不再重复追加 current_msg
+    msgs = mem_mgr.build_context(
+        group_id, task if log_user_msg else "", sender_name, ev_time,
+    )
     msgs.append({
         "role": "system",
         "content": (

@@ -230,8 +230,13 @@ class TestFlushBufferToolIntegration:
             sched_calls.append({"time_str": time_str, "content": content, "group_id": group_id, "user_id": user_id})
             return True, f"已设定定时消息: 2026-12-16 23:55:00 → 「{content}」"
 
-        async def _fake_chat(messages, max_tokens=512, tools=None, enable_thinking=None, **kwargs):
-            llm_calls.append({"messages": messages, "tools": tools, "enable_thinking": enable_thinking})
+        async def _fake_chat(messages, max_tokens=512, tools=None, enable_thinking=None, tool_choice=None, **kwargs):
+            llm_calls.append({
+                "messages": messages,
+                "tools": tools,
+                "enable_thinking": enable_thinking,
+                "tool_choice": tool_choice,
+            })
             if len(llm_calls) == 1:
                 return {
                     "content": "",
@@ -276,8 +281,10 @@ class TestFlushBufferToolIntegration:
             assert sched_calls[0]["time_str"] == "20分钟后"
 
             assert len(llm_calls) == 2
-            # 第二轮回灌必须显式关闭 thinking 且携带 role=tool 消息
+            # 第二轮回灌必须显式关闭 thinking、透传 tools + tool_choice="none" 保住前缀缓存，并携带 role=tool
             assert llm_calls[1]["enable_thinking"] is False
+            assert llm_calls[1]["tools"] == llm_calls[0]["tools"]
+            assert llm_calls[1]["tool_choice"] == "none"
             assert llm_calls[1]["messages"][-1]["role"] == "tool"
             assert llm_calls[1]["messages"][-1]["tool_call_id"] == "call_rem_1"
 

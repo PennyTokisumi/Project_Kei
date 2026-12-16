@@ -161,6 +161,7 @@ async def _relay_tool_result(
     tool_call: dict,
     tool_res: ToolResult,
     *,
+    tools: list[dict] | None = None,
     max_tokens: int = 512,
 ) -> str:
     """将非直出型工具结果以标准 role=tool 消息回灌给 LLM，生成 Kei 自然口吻回复"""
@@ -176,10 +177,13 @@ async def _relay_tool_result(
         "tool_call_id": call_id,
         "content": tool_res.text,
     })
-    # 二次润色关闭 thinking：事实结果已确定，关思考响应更快（~0.5s）且不烧思考 token
+    # 二次润色关闭 thinking，并透传同套 tools + tool_choice="none"：
+    # 实测保留 tools 前缀可让 DeepSeek 前缀缓存从 0% 提到 91%+，同时禁止递归调工具。
     r = await llm_client.chat(
         messages=relay_msgs,
         max_tokens=max_tokens,
+        tools=tools or None,
+        tool_choice="none" if tools else None,
         enable_thinking=False,
     )
     return (r.get("content") or "").strip() or tool_res.text
@@ -291,7 +295,7 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
                 nb_logger.warning(f"[free_chat] 群 {gid} 发送工具结果失败: {e!r}")
             return
         # 回灌型工具：二次润色成 Kei 自然口吻再发送
-        relay_text = await _relay_tool_result(msgs_for_llm, tool_call, tool_res)
+        relay_text = await _relay_tool_result(msgs_for_llm, tool_call, tool_res, tools=tools)
         relay_segs = _split_reply(relay_text) or [relay_text]
         for i, seg in enumerate(relay_segs):
             try:
@@ -1122,7 +1126,7 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
             if tool_res.already_sent:
                 await llm_at_handler.finish()
             await llm_at_handler.finish(Message(f"\n{tool_res.text}"), at_sender=True)
-        relay_text = await _relay_tool_result(msgs, tool_call, tool_res)
+        relay_text = await _relay_tool_result(msgs, tool_call, tool_res, tools=tools)
         relay_segs = _split_reply(relay_text) or [relay_text]
         memory.add_assistant_message(gid, tool_res.memory_summary or relay_segs[-1])
         memory.mark_spoke(gid)

@@ -75,6 +75,7 @@ class LLMClient:
         tools: Optional[list[dict]],
         enable_thinking: bool,
         effort: str,
+        tool_choice: Optional[str] = None,
     ) -> dict:
         """组装请求体（单独抽出来是为了能脱离网络单测）
 
@@ -98,7 +99,7 @@ class LLMClient:
                 payload["thinking"] = {"type": "disabled"}
         if tools:
             payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            payload["tool_choice"] = tool_choice or "auto"
         return payload
 
     async def chat(
@@ -109,6 +110,7 @@ class LLMClient:
         tools: Optional[list[dict]] = None,
         enable_thinking: Optional[bool] = None,
         thinking_effort: Optional[str] = None,
+        tool_choice: Optional[str] = None,
     ) -> dict:
         """发送聊天请求
 
@@ -130,7 +132,8 @@ class LLMClient:
             return {"content": "", "error": "API Key 未配置", "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
 
         payload = self._build_payload(
-            messages, temperature, max_tokens, tools, enable_thinking, effort
+            messages, temperature, max_tokens, tools, enable_thinking, effort,
+            tool_choice=tool_choice,
         )
 
         start = time.monotonic()
@@ -223,6 +226,7 @@ class LLMClient:
                 tools=tools,
                 enable_thinking=False,
                 thinking_effort=thinking_effort,
+                tool_choice=tool_choice,
             )
 
         return {
