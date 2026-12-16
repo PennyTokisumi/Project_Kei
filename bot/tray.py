@@ -14,7 +14,10 @@ try:
 except ImportError:
     pystray = None
 
-logger = logging.getLogger("tray")
+try:
+    from nonebot import logger
+except ImportError:
+    logger = logging.getLogger("tray")
 
 # ─── Windows 开机自启动 ────────────────────────────────────────
 STARTUP_NAME = "Project_Kei.lnk"

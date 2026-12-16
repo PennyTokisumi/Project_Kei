@@ -100,11 +100,12 @@ def _parse_time(time_str: str) -> str | None:
         if prefix in ('晚上', '下午', '中午') and hour < 12:
             hour += 12
 
-        minute = 30 if half else 0
-        dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if dt <= now:
-            dt += timedelta(days=1)
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
+        if 0 <= hour <= 23:
+            minute = 30 if half else 0
+            dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if dt <= now:
+                dt += timedelta(days=1)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
 
     # "HH:MM" 或 "H:MM"
     m = re.match(r'^(\d{1,2}):(\d{2})$', s)

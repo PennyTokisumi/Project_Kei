@@ -8,6 +8,7 @@
 """
 
 import asyncio
+from collections import OrderedDict
 import random
 import re
 import time as _time
@@ -36,16 +37,17 @@ from .utils import (
 
 driver = get_driver()
 
-# ─── 消息去重（防止重复推送）──────────────────────────
-_SEEN_MSG_IDS: set[int] = set()
+# ─── 消息去重（防止重复推送，FIFO 淘汰避免满额清零丢历史）───
+_SEEN_MSG_IDS_MAX = 200
+_SEEN_MSG_IDS: OrderedDict[int, None] = OrderedDict()
 
 def _is_dup(event: GroupMessageEvent) -> bool:
     msg_id = event.message_id
     if msg_id in _SEEN_MSG_IDS:
         return True
-    _SEEN_MSG_IDS.add(msg_id)
-    if len(_SEEN_MSG_IDS) > 200:
-        _SEEN_MSG_IDS.clear()
+    _SEEN_MSG_IDS[msg_id] = None
+    while len(_SEEN_MSG_IDS) > _SEEN_MSG_IDS_MAX:
+        _SEEN_MSG_IDS.popitem(last=False)
     return False
 
 

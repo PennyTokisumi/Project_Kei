@@ -264,10 +264,10 @@ def _renumber_memories(conn=None):
     for i, row in enumerate(rows, 1):
         if row["id"] != i:
             conn.execute("UPDATE llm_memory SET id=? WHERE id=?", (i, row["id"]))
-    conn.commit()
-    # 重置自增起点
+    # 重置自增起点并与重排一起原子提交
     max_id = conn.execute("SELECT MAX(id) FROM llm_memory").fetchone()[0] or 0
     conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='llm_memory'", (max_id,))
+    conn.commit()
 
 
 def cleanup_memory(max_count: int = 500):

@@ -96,11 +96,34 @@ async def get_reply_text(event: GroupMessageEvent, bot: Bot | None = None) -> st
     return ""
 
 
+# 纯文本 / @ / 表情 / 图片 / 引用段本身不会藏着合并转发；
+# 只有出现其他段类型（如 json/xml/node/forward）、消息段为空，或文本含转发占位词时
+# 才走 get_msg 兜底，避免每条普通群聊消息都额外打一次 OneBot get_msg RPC。
+_PLAIN_NON_FORWARD_TYPES = frozenset({"text", "at", "face", "image", "reply"})
+
+
+def _may_contain_forward(event: GroupMessageEvent) -> bool:
+    """判断消息是否可能隐藏合并转发段，需要调用 get_msg 兜底检查"""
+    segs = getattr(event, "message", None)
+    if not segs:
+        return True
+    for seg in segs:
+        t = getattr(seg, "type", "")
+        if t not in _PLAIN_NON_FORWARD_TYPES:
+            return True
+        if t == "text":
+            txt = (getattr(seg, "data", None) or {}).get("text", "")
+            if "聊天记录" in txt or "合并" in txt:
+                return True
+    return False
+
+
 async def get_forward_text(event: GroupMessageEvent, bot: Bot | None = None) -> str:
     """获取转发/合并消息的内容文本。
 
-    event.message 中的 forward 段（NoneBot 解析后）→ get_forward_msg，
-    或通过 get_msg 获取原始消息 → 找 forward 段 → get_forward_msg。
+    1. event.message 中已有 forward 段 → 直接调 get_forward_msg；
+    2. 仅当消息可能包含隐藏转发段（非普通文本/at/face/image/reply 段，
+       或文本出现「聊天记录/合并」占位）时，才调 get_msg 兜底查原始段。
     """
     if bot is None:
         return ""
@@ -112,9 +135,15 @@ async def get_forward_text(event: GroupMessageEvent, bot: Bot | None = None) -> 
             if fwd_id:
                 try:
                     resp = await bot.call_api("get_forward_msg", id=fwd_id)
-                    return _parse_forward_response(resp)
+                    result = _parse_forward_response(resp)
+                    if result:
+                        return result
                 except Exception:
                     pass
+
+    # 普通纯文本消息直接返回，不再无条件调 get_msg
+    if not _may_contain_forward(event):
+        return ""
 
     # 2. get_msg 完整消息中找 forward 段
     try:

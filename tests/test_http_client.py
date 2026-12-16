@@ -8,8 +8,10 @@
 `new_client()` 必须把它传给 httpx。
 """
 
+import asyncio
 import ssl
 
+import httpx
 import pytest
 
 
@@ -85,3 +87,101 @@ class TestNoStrayAsyncClient:
             "发现直接用 httpx.AsyncClient 的地方，应该改用 utils.http.new_client：\n  "
             + "\n  ".join(offenders)
         )
+
+
+class TestPooledHttpClient:
+    """连接池复用、代理热切换、隔离、无状态 Cookie 与退出关闭"""
+
+    def test_reuses_same_client_within_loop(self):
+        import utils.http as http_mod
+
+        async def _run():
+            try:
+                async with http_mod.new_client(timeout=10) as c1:
+                    async with http_mod.new_client(timeout=30) as c2:
+                        assert c1._client is c2._client
+                        assert c1._timeout == 10
+                        assert c2._timeout == 30
+            finally:
+                await http_mod.close_pooled_clients()
+
+        asyncio.run(_run())
+
+    def test_isolates_proxy_trust_env_and_redirects(self):
+        import utils.http as http_mod
+
+        async def _run():
+            try:
+                async with http_mod.new_client(timeout=10) as c_default:
+                    async with http_mod.new_client(timeout=10, trust_env=False) as c_local:
+                        async with http_mod.new_client(timeout=10, follow_redirects=True) as c_redir:
+                            async with http_mod.new_client(timeout=10, proxy="http://127.0.0.1:7890") as c_proxy:
+                                ids = {
+                                    id(c_default._client),
+                                    id(c_local._client),
+                                    id(c_redir._client),
+                                    id(c_proxy._client),
+                                }
+                                assert len(ids) == 4
+            finally:
+                await http_mod.close_pooled_clients()
+
+        asyncio.run(_run())
+
+    def test_rebuilds_pool_when_system_proxy_changes(self, monkeypatch):
+        """模拟 Clash 开关导致系统代理变化 → 自动重建客户端并关闭旧池"""
+        import utils.http as http_mod
+
+        state = {"fp": (("http", "http://127.0.0.1:7890"),)}
+        monkeypatch.setattr(http_mod, "_system_proxy_fingerprint", lambda: state["fp"])
+
+        async def _run():
+            try:
+                async with http_mod.new_client(timeout=10) as c1:
+                    old_client = c1._client
+                assert not old_client.is_closed
+
+                # 模拟关闭系统代理
+                state["fp"] = ()
+                async with http_mod.new_client(timeout=10) as c2:
+                    new_client_obj = c2._client
+                assert new_client_obj is not old_client
+                # 让事件循环跑完异步 aclose 任务
+                await asyncio.sleep(0)
+                assert old_client.is_closed
+            finally:
+                await http_mod.close_pooled_clients()
+
+        asyncio.run(_run())
+
+    def test_pooled_client_does_not_persist_cookies(self):
+        """共享客户端不存储 Set-Cookie，避免跨请求串 Cookie"""
+        import utils.http as http_mod
+
+        async def _run():
+            try:
+                async with http_mod.new_client(timeout=10) as lease:
+                    resp = httpx.Response(
+                        200,
+                        headers={"Set-Cookie": "sid=leak; Path=/"},
+                        request=httpx.Request("GET", "https://example.com/"),
+                    )
+                    lease._client.cookies.extract_cookies(resp)
+                    assert len(lease._client.cookies) == 0
+            finally:
+                await http_mod.close_pooled_clients()
+
+        asyncio.run(_run())
+
+    def test_close_pooled_clients_closes_all(self):
+        import utils.http as http_mod
+
+        async def _run():
+            async with http_mod.new_client(timeout=10) as c1:
+                async with http_mod.new_client(timeout=10, trust_env=False) as c2:
+                    raw1, raw2 = c1._client, c2._client
+            await http_mod.close_pooled_clients()
+            assert raw1.is_closed
+            assert raw2.is_closed
+
+        asyncio.run(_run())

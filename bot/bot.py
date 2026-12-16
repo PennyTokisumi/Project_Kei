@@ -138,6 +138,7 @@ def _setup_loop_watchdog(interval: float = 0.2, threshold: float = 0.3) -> None:
     import time
 
     driver = nonebot.get_driver()
+    watchdog_task: list[asyncio.Task] = []
 
     @driver.on_startup
     async def _start_watchdog() -> None:
@@ -153,11 +154,20 @@ def _setup_loop_watchdog(interval: float = 0.2, threshold: float = 0.3) -> None:
                     )
                 last = now
 
-        asyncio.create_task(_beat())
+        watchdog_task.append(asyncio.create_task(_beat()))
         nonebot.logger.info(
             f"事件循环探针已启动（每 {interval * 1000:.0f} ms，超过 "
             f"{threshold * 1000:.0f} ms 才报）"
         )
+
+    @driver.on_shutdown
+    async def _stop_watchdog() -> None:
+        for task in watchdog_task:
+            if not task.done():
+                task.cancel()
+        watchdog_task.clear()
+        from utils.http import close_pooled_clients
+        await close_pooled_clients()
 
 
 def main():
