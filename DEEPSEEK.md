@@ -2161,3 +2161,11 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
 - `reload_targets()` 在 Pixiv 订阅数变动导致 `pixiv_interval_for(pixiv_count)` 变化时，对已有 Pixiv 任务调用 `scheduler.modify_job(job_id, trigger=IntervalTrigger(...), next_run_time=old_next)`，避免 `reschedule_job()` 重置 `next_run_time` 导致任务重新挤在同一时刻触发。
 - `tests/test_pixiv_illust.py` 新增 `TestReloadReschedulesPixivInterval`（用真实 `AsyncIOScheduler` 验证 60→10 订阅增删时老任务间隔 300→360→300 同步变化、原错峰时间纹丝不动、且不碰 B站与 `daily_*` 任务）。
 - 全量：**408 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
+
+## 36. v2.8.2 — 思考空正文兜底 + Sensei 敏感度与人设微调 + 关闭群聊读图（2026-12-16）
+
+- **思考空正文分流与一次兜底重试**（`client.py`）：日志补打 `finish_reason`，区分真正 `length` 截断与 `deepseek-flash` 偶发思考后返回空正文；非 `length` 且无 `tool_calls` 的空正文在记完本次用量后自动以 `enable_thinking=False` 重试一次（尊重重试后的 `[PASS]`，防死循环）。
+- **自由聊天对 Sensei 敏感度提升 + 可观测日志**（`llm_chat/__init__.py`、`persona.py`）：`_flush_buffer()` 尾部指令精简为 3 条短规则，区分 Sensei 高敏感度与普通群友默认沉默；补齐 `[free_chat]` 沉默/过滤/发送失败及后台刷新 task 异常回调日志。
+- **人设微调**（`persona.py`）：去硬性 `2-4 句` 框框改为按语境自然把握篇幅；合并放宽括号描写（允许偶尔轻度动作/心理/神态，要求克制频率）；补全 Pixiv 监测职责并减少语气词固定起手。
+- **关闭群聊图片视觉解析**（`utils.py`、`llm_chat/__init__.py`、`persona.py`）：`extract_text()` 忽略 `image` 段，纯图/表情包静默跳过不再触发 LLM 与 `get_msg`，图文混发仅保留文字；对话入口停传 `images`（保留底层 `extract_images` 与 `build_context` 接口可随时恢复）。
+- **测试**：`test_client_thinking.py` 新增 5 例、`tests/test_extract_text.py` 新增 5 例；全量 **418 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
