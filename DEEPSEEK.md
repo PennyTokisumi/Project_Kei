@@ -2169,3 +2169,10 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
 - **人设微调**（`persona.py`）：去硬性 `2-4 句` 框框改为按语境自然把握篇幅；合并放宽括号描写（允许偶尔轻度动作/心理/神态，要求克制频率）；补全 Pixiv 监测职责并减少语气词固定起手。
 - **关闭群聊图片视觉解析**（`utils.py`、`llm_chat/__init__.py`、`persona.py`）：`extract_text()` 忽略 `image` 段，纯图/表情包静默跳过不再触发 LLM 与 `get_msg`，图文混发仅保留文字；对话入口停传 `images`（保留底层 `extract_images` 与 `build_context` 接口可随时恢复）。
 - **测试**：`test_client_thinking.py` 新增 5 例、`tests/test_extract_text.py` 新增 5 例；全量 **418 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟通过。
+
+## 37. v2.8.3 — 共享 HTTP 连接池 + 转发解析收紧 + 托盘日志统一与细节加固（2026-12-16）
+
+- **共享 HTTP 连接池**（`utils/http.py`、`bot.py`）：按事件循环与 `(proxy, trust_env, follow_redirects)` 复用 `httpx.AsyncClient`（`keepalive_expiry=45s`）；每次借出前通过 `urllib.request.getproxies()`（实测 `0.012 ms`）比对系统代理指纹，Clash 运行中开关或换端口自动重建并异步关闭旧池；挂载无状态 CookiePolicy（忽略 `Set-Cookie`，防跨请求串 Cookie）；退出时 `on_shutdown` 调 `close_pooled_clients()` 清理。实测直连 B站 `nav` 热连接均耗时 `69.4 ms → 35.0 ms`（约 2× 提速）。
+- **收紧 `get_forward_text()` 冗余 `get_msg` RPC**（`llm_chat/utils.py`）：核对 `bot.log` / SnowLuma 真实样本确认合并转发以 `[forward:id=...]` 到达，改为仅在非普通段（`json`/`xml`/`node`/`forward` 等）、空段或文本含「聊天记录/合并」时才走 `get_msg` 兜底，普通消息不再每条多打一次 `get_msg`。
+- **托盘日志统一与轻量加固**：`tray.py` 改用 `nonebot.logger` 进入 `bot.log`；`_SEEN_MSG_IDS` 改为 `OrderedDict` FIFO 淘汰；`_renumber_memories()` 原子提交 `sqlite_sequence`；`bot.py` watchdog 保存 task 引用并在退出时取消；`agent._parse_time()` 补 `0..23` 范围校验防非法小时抛 `ValueError`。
+- **测试**：`test_http_client.py` 新增 5 例、`tests/test_forward_and_dedup.py` 新增 7 例；全量 **430 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟 + 2 小时实机稳跑验证通过。
