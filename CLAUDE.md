@@ -712,12 +712,13 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.8.3
-- **测试**：430 passed（2 skipped）
+- **版本**：v2.9.0
+- **测试**：459 passed（2 skipped）
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：32 条（锁定 9 / 可整理 23）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）
 - **功能**：B站全类型动态 + B站直播 + 斗鱼直播 + **Pixiv 画师作品**监控推送；
   群管理指令；LLM 角色扮演（DeepSeek/Gemini 双供应商，纯文本交互，群聊图片/表情包自动过滤）；
+  **10 项自然语言 Function Calling 工具调用**（`show_help` / `ask_gemini` / `set_reminder` / `get_status` / `get_balance` / `get_llm_usage` / `list_monitors` / `set_daily_schedule` / `add_monitor` / `remember_fact`）；
   人设文件 + 事实记忆 + 短期记忆；自由聊天批量判断；回复可拆多条发送；
-  Antigravity Gemini 桌面端单会话集成；定时提醒与每日公告。
+  Antigravity Gemini 桌面端单会话集成；定时提醒与每日公告（支持原文直发与 `kei:` 现炒双模式）。

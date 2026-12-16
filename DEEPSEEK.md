@@ -2176,3 +2176,16 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
 - **收紧 `get_forward_text()` 冗余 `get_msg` RPC**（`llm_chat/utils.py`）：核对 `bot.log` / SnowLuma 真实样本确认合并转发以 `[forward:id=...]` 到达，改为仅在非普通段（`json`/`xml`/`node`/`forward` 等）、空段或文本含「聊天记录/合并」时才走 `get_msg` 兜底，普通消息不再每条多打一次 `get_msg`。
 - **托盘日志统一与轻量加固**：`tray.py` 改用 `nonebot.logger` 进入 `bot.log`；`_SEEN_MSG_IDS` 改为 `OrderedDict` FIFO 淘汰；`_renumber_memories()` 原子提交 `sqlite_sequence`；`bot.py` watchdog 保存 task 引用并在退出时取消；`agent._parse_time()` 补 `0..23` 范围校验防非法小时抛 `ValueError`。
 - **测试**：`test_http_client.py` 新增 5 例、`tests/test_forward_and_dedup.py` 新增 7 例；全量 **430 passed, 2 skipped**，4 插件真 `nonebot.init()` 冒烟 + 2 小时实机稳跑验证通过。
+
+## 38. v2.9.0 — 自然语言 Function Calling 10 工具接入 + 自由聊与满容短期记忆修复（2026-12-17）
+
+- **自然语言工具调用底座**（`llm_chat/tools.py`、`llm_chat/client.py`、`llm_chat/__init__.py`）：新增可扩展 Function Calling 注册表（`ToolSpec` / `ToolContext` / `ToolResult`），支持两类输出模式（`direct` 直接回复与 `relay` 回灌 Kei 润色转述）和双层 `sensei_only` 权限硬隔离（schema 按发言人过滤 + 执行前二次拦截）；同时完整保留全部显式 `@Kei` 指令及 `KEI OFF` 离线可用性。
+- **接入 10 项自然语言工具**（分 3 批落地并完成 DeepSeek 实机 18/18 意图路由验证）：
+  - 基础与 Agent：`show_help`（公开直出）、`ask_gemini`（仅 Sensei，复用 Antigravity 单会话通道且避免重复写入当前消息）、`set_reminder`（公开回灌，确认与到点提醒双 `@` 发言人）；
+  - 状态与查询：`get_status`（公开直出）、`get_balance`（仅 Sensei 回灌）、`get_llm_usage`（仅 Sensei 回灌）、`list_monitors`（公开直出，扁平单层合并转发且支持 `all_pages=True` 依次发完 Pixiv 分页）；
+  - 定时与写操作：`set_daily_schedule`（公开回灌，支持 `exact` 原文直发与 `kei:` 每日到点现炒双模式及关闭）、`add_monitor`（公开回灌，严格要求纯数字 ID）、`remember_fact`（仅 Sensei 回灌）。
+- **工具回灌前缀缓存优化**（`llm_chat/client.py`、`llm_chat/__init__.py`）：新增 `tool_choice` 参数支持，回灌第 2 轮调用传入 `tools=tools, tool_choice="none"` 保持前缀一致，实测 DeepSeek 第 2 轮缓存命中率从 `0%` 提升至 `91.3%`。
+- **修复两个潜伏历史 bug**：
+  - 拆分 `_llm_enabled_rule` 专供不带 `@` 的 `free_chat`，修复自由聊下以 `kei` / `Kei` / `llm` / `gemini` / `help` 等英文指令前缀开头被静默丢弃的问题（`@Kei` 入口仍保留 `_llm_on_rule` 显式指令硬闸门）；
+  - 修复 `memory._insert_sorted()` 在定长 `deque(maxlen=20)` 满容时乱序调用 `dq.insert()` 抛 `IndexError: deque already at its maximum size` 导致 `_flush_buffer` 崩溃吞消息的问题，并补齐 `add_message` 对 `ev_time <= 0` 的兜底时间。
+- **测试**：新增 `tests/test_llm_tools.py` 及多组回归用例；全量 **459 passed, 2 skipped**，4 插件真 `nonebot.init()` 加载与实机联调通过。
