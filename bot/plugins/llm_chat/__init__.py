@@ -14,7 +14,7 @@ import re
 import time as _time
 
 from nonebot import get_driver, logger as nb_logger, on_message
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageSegment
 from nonebot.rule import Rule, to_me, startswith
 
 from config import config, SENSEI_QQ
@@ -139,20 +139,57 @@ def _should_flush(gid: int) -> bool:
     return elapsed >= MAX_WAIT
 
 
-async def _maybe_run_tool(result: dict, ctx: ToolContext) -> ToolResult | None:
-    """若模型返回 tool_calls，执行首个合法工具并返回 ToolResult"""
+async def _maybe_run_tool(result: dict, ctx: ToolContext) -> tuple[dict, ToolResult] | None:
+    """若模型返回 tool_calls，执行首个合法工具并返回 (tool_call, ToolResult)"""
     tool_calls = result.get("tool_calls") or []
     if not tool_calls:
         return None
-    tool_res = await execute_tool_call(tool_calls[0], ctx)
+    tool_call = tool_calls[0]
+    tool_res = await execute_tool_call(tool_call, ctx)
     if tool_res and tool_res.handled and tool_res.text:
-        fn_name = (tool_calls[0].get("function") or {}).get("name", "?")
+        fn_name = (tool_call.get("function") or {}).get("name", "?")
         nb_logger.info(
             f"[tools] 群 {ctx.group_id} 用户 {ctx.user_id} 触发工具 {fn_name}"
             f"（{'直出' if tool_res.direct else '回灌'}）"
         )
-        return tool_res
+        return tool_call, tool_res
     return None
+
+
+async def _relay_tool_result(
+    base_msgs: list[dict],
+    tool_call: dict,
+    tool_res: ToolResult,
+    *,
+    max_tokens: int = 512,
+) -> str:
+    """将非直出型工具结果以标准 role=tool 消息回灌给 LLM，生成 Kei 自然口吻回复"""
+    relay_msgs = list(base_msgs)
+    call_id = tool_call.get("id") or "call_tool_0"
+    relay_msgs.append({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [tool_call],
+    })
+    relay_msgs.append({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": tool_res.text,
+    })
+    # 二次润色关闭 thinking：事实结果已确定，关思考响应更快（~0.5s）且不烧思考 token
+    r = await llm_client.chat(
+        messages=relay_msgs,
+        max_tokens=max_tokens,
+        enable_thinking=False,
+    )
+    return (r.get("content") or "").strip() or tool_res.text
+
+
+def _build_group_msg(text: str, *, at_user_id: int | None = None) -> Message:
+    """构造群消息；需要 @ 发言人时在段首拼上 MessageSegment.at"""
+    if at_user_id:
+        return MessageSegment.at(at_user_id) + Message(f" {text}")
+    return Message(text)
 
 
 async def _flush_buffer(gid: int, bot: Bot, version: int):
@@ -234,16 +271,39 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
         user_id=int(msgs[-1].get("user_id", 0) or 0),
         is_sensei=all_sensei,
         sender_name=msgs[-1]["sender_name"],
+        ev_time=msgs[-1]["ev_time"],
         bot=bot,
     )
-    tool_res = await _maybe_run_tool(result, tool_ctx)
-    if tool_res and tool_res.direct:
-        try:
-            await bot.send_group_msg(group_id=gid, message=Message(tool_res.text))
-            memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
-            memory.mark_spoke(gid)
-        except Exception as e:
-            nb_logger.warning(f"[free_chat] 群 {gid} 发送工具结果失败: {e!r}")
+    tool_outcome = await _maybe_run_tool(result, tool_ctx)
+    if tool_outcome is not None:
+        tool_call, tool_res = tool_outcome
+        at_uid = tool_ctx.user_id if (tool_res.at_user and tool_ctx.user_id) else None
+        if tool_res.direct:
+            try:
+                await bot.send_group_msg(
+                    group_id=gid,
+                    message=_build_group_msg(tool_res.text, at_user_id=at_uid),
+                )
+                memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
+                memory.mark_spoke(gid)
+            except Exception as e:
+                nb_logger.warning(f"[free_chat] 群 {gid} 发送工具结果失败: {e!r}")
+            return
+        # 回灌型工具：二次润色成 Kei 自然口吻再发送
+        relay_text = await _relay_tool_result(msgs_for_llm, tool_call, tool_res)
+        relay_segs = _split_reply(relay_text) or [relay_text]
+        for i, seg in enumerate(relay_segs):
+            try:
+                msg_obj = _build_group_msg(seg, at_user_id=(at_uid if i == 0 else None))
+                await bot.send_group_msg(group_id=gid, message=msg_obj)
+                memory.add_assistant_message(
+                    gid, tool_res.memory_summary if (tool_res.memory_summary and i == len(relay_segs) - 1) else seg
+                )
+            except Exception as e:
+                nb_logger.warning(f"[free_chat] 群 {gid} 发送工具回灌回复失败: {e!r}")
+            if i < len(relay_segs) - 1:
+                await asyncio.sleep(_segment_delay())
+        memory.mark_spoke(gid)
         return
 
     reply = result.get("content", "").strip()
@@ -1045,13 +1105,28 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
         user_id=event.user_id,
         is_sensei=is_sensei,
         sender_name=sender_name,
+        ev_time=event.time,
         bot=bot,
     )
-    tool_res = await _maybe_run_tool(result, tool_ctx)
-    if tool_res and tool_res.direct:
-        memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
+    tool_outcome = await _maybe_run_tool(result, tool_ctx)
+    if tool_outcome is not None:
+        tool_call, tool_res = tool_outcome
+        if tool_res.direct:
+            memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
+            memory.mark_spoke(gid)
+            await llm_at_handler.finish(Message(f"\n{tool_res.text}"), at_sender=True)
+        relay_text = await _relay_tool_result(msgs, tool_call, tool_res)
+        relay_segs = _split_reply(relay_text) or [relay_text]
+        memory.add_assistant_message(gid, tool_res.memory_summary or relay_segs[-1])
         memory.mark_spoke(gid)
-        await llm_at_handler.finish(Message(f"\n{tool_res.text}"), at_sender=True)
+        for i, seg in enumerate(relay_segs):
+            if i == 0:
+                await llm_at_handler.send(Message(f"\n{seg}"), at_sender=True)
+            else:
+                await llm_at_handler.send(Message(seg))
+            if i < len(relay_segs) - 1:
+                await asyncio.sleep(_segment_delay())
+        await llm_at_handler.finish()
 
     reply = (result.get("content") or "").strip()
     segments = _split_reply(reply)

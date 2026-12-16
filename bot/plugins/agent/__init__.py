@@ -304,6 +304,96 @@ gemini_cmd = on_message(
     priority=3, block=True,
 )
 
+async def run_gemini_task(
+    task: str,
+    *,
+    group_id: int,
+    sender_name: str,
+    ev_time: int,
+    bot: Bot,
+    log_user_msg: bool = True,
+) -> tuple[bool, str]:
+    """执行一次完整的 Kei ↔ Antigravity Gemini 协作流程（供 @Kei Gemini 与 ask_gemini 工具共用）
+
+    返回 `(ok, kei_reply)`；失败时返回 `(False, 错误提示文案)`。
+    """
+    from plugins.llm_chat.client import llm_client
+    from plugins.llm_chat.memory import memory as mem_mgr
+
+    task = task.strip()
+    if not task:
+        return False, "请告诉我需要转达给 Gemini 的具体任务。"
+
+    if not llm_client.available:
+        return False, "LLM 服务未配置，无法联系 Gemini。"
+
+    # 1. Kei 用严肃认真的工作口吻把任务转达给 Gemini
+    msgs = mem_mgr.build_context(group_id, task, sender_name, ev_time)
+    msgs.append({
+        "role": "system",
+        "content": (
+            f"老师（{sender_name}）让你转达一件事给搭档 Gemini：{task}\n\n"
+            "现在你要在你们的 Antigravity 专属频道里和平等搭档 Gemini 对接这项任务。\n"
+            "请保持 Kei 面对工作和搭档时「严肃、认真、高效、条理清晰」的口吻，"
+            "平等沟通（称呼 Gemini、Gemini桑 或 Geminiさん，不要叫先生或前辈），"
+            "不要傲娇、不要撒娇卖萌、不要多余寒暄，1-2 句把事情准确转达清楚即可。\n\n"
+            "直接输出你要对 Gemini 说的话，不要加引号或其他包装。"
+        ),
+    })
+    result = await llm_client.chat(messages=msgs, max_tokens=200, enable_thinking=False)
+    kei_intro = (result.get("content") or task).strip()
+
+    # 发给 Antigravity 时保留 Kei 口吻，同时原样附带老师原始任务，防止转述丢参数/路径
+    gemini_payload = f"{kei_intro}\n\n【老师原话】\n{task}"
+
+    # 2. 发过渡语到群
+    if bot is not None:
+        await _send_transition(group_id, bot)
+
+    # 3. 调用 Antigravity 桌面端 Gemini 会话（首次新建，之后沿用同一 conversationId）
+    try:
+        gemini_reply = await ask_gemini(
+            gemini_payload,
+            first_turn_preamble=_build_gemini_preamble(),
+        )
+    except GeminiError as e:
+        return False, str(e)
+    except Exception as e:
+        nb_logger.error(f"[Agent] Gemini 调用异常: {e!r}")
+        return False, f"[Gemini 处理出错: {type(e).__name__}]"
+
+    gemini_raw = gemini_reply.text
+
+    # 4. Kei 把 Gemini 的结果转述给老师（面对老师时带一点傲娇）
+    msgs.append({"role": "assistant", "content": kei_intro})
+    msgs.append({
+        "role": "system",
+        "content": (
+            "你刚才在 Antigravity 里和搭档 Gemini 对接了这件事，现在 Gemini 已经回复了。\n"
+            "现在你要把结果汇报给老师：面对老师时可以带一点 Kei 平时的傲娇、嘴硬或顺带叮嘱，"
+            "但不要浮夸，核心结论和执行结果必须交代清楚，自然简短 1-3 句话。\n"
+            "不要直接大段照抄原文，可以自然地提到是和 Gemini（或 Gemini桑）对接的结果；"
+            "如果内容较长可以顺口提醒老师去 Antigravity 看完整过程。\n\n"
+            f"【你向 Gemini 转达的问题】{kei_intro}\n\n"
+            f"【Gemini 的回复】\n{gemini_raw[:3000]}"
+        ),
+    })
+    result = await llm_client.chat(messages=msgs, max_tokens=512, enable_thinking=False)
+    kei_reply = (result.get("content") or gemini_raw[:500]).strip()
+
+    if not kei_reply:
+        kei_reply = gemini_raw[:500]
+
+    if len(kei_reply) > 2000:
+        kei_reply = kei_reply[:2000] + "\n\n[结果过长，已截断]"
+
+    if log_user_msg:
+        mem_mgr.add_message(group_id, sender_name, f"[指令:Gemini] {task}", ev_time)
+        mem_mgr.add_assistant_message(group_id, f"[Gemini回复] {kei_reply[:200]}")
+
+    return True, kei_reply
+
+
 @gemini_cmd.handle()
 async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
     """@Kei Gemini <任务> → Kei 用自己的话问 Antigravity Gemini → 转述结果（仅 Sensei）"""
@@ -314,8 +404,6 @@ async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
         )
         return
 
-    from plugins.llm_chat.client import llm_client
-    from plugins.llm_chat.memory import memory as mem_mgr
     from plugins.llm_chat.utils import extract_user_name
 
     task = event.get_plaintext().strip()
@@ -343,82 +431,16 @@ async def handle_gemini_cmd(event: GroupMessageEvent, bot: Bot):
         return
 
     nb_logger.info(f"[Agent] @Kei Gemini 指令: {task[:200]}")
-
-    if not llm_client.available:
-        await gemini_cmd.finish(
-            Message("\nLLM 服务未配置，无法使用 Gemini 指令。"),
-            at_sender=True,
-        )
-        return
-
-    # 1. Kei 用严肃认真的工作口吻把任务转达给 Gemini
     sender_name = extract_user_name(event)
-    msgs = mem_mgr.build_context(event.group_id, task, sender_name, event.time)
-    msgs.append({
-        "role": "system",
-        "content": (
-            f"老师（{sender_name}）让你转达一件事给搭档 Gemini：{task}\n\n"
-            "现在你要在你们的 Antigravity 专属频道里和平等搭档 Gemini 对接这项任务。\n"
-            "请保持 Kei 面对工作和搭档时「严肃、认真、高效、条理清晰」的口吻，"
-            "平等沟通（称呼 Gemini、Gemini桑 或 Geminiさん，不要叫先生或前辈），"
-            "不要傲娇、不要撒娇卖萌、不要多余寒暄，1-2 句把事情准确转达清楚即可。\n\n"
-            "直接输出你要对 Gemini 说的话，不要加引号或其他包装。"
-        ),
-    })
-    result = await llm_client.chat(messages=msgs, max_tokens=200, enable_thinking=False)
-    kei_intro = (result.get("content") or task).strip()
-
-    # 发给 Antigravity 时保留 Kei 口吻，同时原样附带老师原始任务，防止转述丢参数/路径
-    gemini_payload = f"{kei_intro}\n\n【老师原话】\n{task}"
-
-    # 2. 发过渡语到群
-    await _send_transition(event.group_id, bot)
-
-    # 3. 调用 Antigravity 桌面端 Gemini 会话（首次新建，之后沿用同一 conversationId）
-    try:
-        gemini_reply = await ask_gemini(
-            gemini_payload,
-            first_turn_preamble=_build_gemini_preamble(),
-        )
-    except GeminiError as e:
-        await gemini_cmd.finish(Message(f"\n{e}"), at_sender=True)
-        return
-    except Exception as e:
-        nb_logger.error(f"[Agent] Gemini 调用异常: {e!r}")
-        await gemini_cmd.finish(
-            Message(f"\n[Gemini 处理出错: {type(e).__name__}]"),
-            at_sender=True,
-        )
-        return
-
-    gemini_raw = gemini_reply.text
-
-    # 4. Kei 把 Gemini 的结果转述给老师（面对老师时带一点傲娇）
-    msgs.append({"role": "assistant", "content": kei_intro})
-    msgs.append({
-        "role": "system",
-        "content": (
-            "你刚才在 Antigravity 里和搭档 Gemini 对接了这件事，现在 Gemini 已经回复了。\n"
-            "现在你要把结果汇报给老师：面对老师时可以带一点 Kei 平时的傲娇、嘴硬或顺带叮嘱，"
-            "但不要浮夸，核心结论和执行结果必须交代清楚，自然简短 1-3 句话。\n"
-            "不要直接大段照抄原文，可以自然地提到是和 Gemini（或 Gemini桑）对接的结果；"
-            "如果内容较长可以顺口提醒老师去 Antigravity 看完整过程。\n\n"
-            f"【你向 Gemini 转达的问题】{kei_intro}\n\n"
-            f"【Gemini 的回复】\n{gemini_raw[:3000]}"
-        ),
-    })
-    result = await llm_client.chat(messages=msgs, max_tokens=512, enable_thinking=False)
-    kei_reply = (result.get("content") or gemini_raw[:500]).strip()
-
-    if not kei_reply:
-        kei_reply = gemini_raw[:500]
-
-    if len(kei_reply) > 2000:
-        kei_reply = kei_reply[:2000] + "\n\n[结果过长，已截断]"
-
-    mem_mgr.add_message(event.group_id, sender_name, f"[指令:Gemini] {task}", event.time)
-    mem_mgr.add_assistant_message(event.group_id, f"[Gemini回复] {kei_reply[:200]}")
-    await gemini_cmd.finish(Message(f"\n{kei_reply}"), at_sender=True)
+    _, reply = await run_gemini_task(
+        task,
+        group_id=event.group_id,
+        sender_name=sender_name,
+        ev_time=event.time,
+        bot=bot,
+        log_user_msg=True,
+    )
+    await gemini_cmd.finish(Message(f"\n{reply}"), at_sender=True)
 
 
 # ══════════════════════════════════════════════════════
@@ -453,6 +475,47 @@ def _split_time_from_msg(text: str) -> tuple[str | None, str]:
             content = text[m.end():].strip()
             return time_str, content
     return None, text
+
+
+async def schedule_reminder_for_user(
+    time_str: str,
+    content: str,
+    *,
+    group_id: int,
+    user_id: int | str,
+) -> tuple[bool, str]:
+    """为指定用户设定一次定时提醒（到点会自动 @ 该用户；供 @Kei remind 与 set_reminder 工具共用）"""
+    from plugins.llm_chat.client import llm_client
+
+    kei_content = content.strip()
+    if kei_content and llm_client.available:
+        r = await llm_client.chat(
+            messages=[{
+                "role": "system",
+                "content": (
+                    "你是 Kei（天童ケイ），傲娇的 AI 少女。\n"
+                    "你的任务是把一条提醒消息改写成你自己说话的风格。\n"
+                    "这是提醒消息本身，不是聊天对话。不要回复、不要确认、不要发表情。\n\n"
+                    f"改写下面这句话：\n「{kei_content}」\n\n"
+                    "只输出改写后的文本。"
+                ),
+            }],
+            max_tokens=60,
+            # 内部改写任务，额度只有 60，开了 thinking 会被思考吃光
+            enable_thinking=False,
+        )
+        rephrased = (r.get("content") or "").strip()
+        if rephrased:
+            kei_content = rephrased
+
+    sched_result = await _execute_schedule_message(
+        content=kei_content,
+        time_str=time_str,
+        group_id=group_id,
+        at_user=str(user_id),
+    )
+    ok = not sched_result.startswith("[schedule_message:")
+    return ok, sched_result
 
 
 @remind_cmd.handle()
@@ -495,35 +558,13 @@ async def handle_remind_cmd(event: GroupMessageEvent, bot: Bot):
     sender_name = extract_user_name(event)
     msgs = mem_mgr.build_context(event.group_id, text, sender_name, event.time)
 
-    # 1. 改写提醒内容（不用 persona，纯文本改写，避免对话模式）
-    kei_content = content
-    if llm_client.available:
-        r = await llm_client.chat(
-            messages=[{
-                "role": "system",
-                "content": (
-                    "你是 Kei（天童ケイ），傲娇的 AI 少女。\n"
-                    "你的任务是把一条提醒消息改写成你自己说话的风格。\n"
-                    "这是提醒消息本身，不是聊天对话。不要回复、不要确认、不要发表情。\n\n"
-                    f"改写下面这句话：\n「{content}」\n\n"
-                    "只输出改写后的文本。"
-                ),
-            }],
-            max_tokens=60,
-            # 内部改写任务，额度只有 60，开了 thinking 会被思考吃光
-            enable_thinking=False,
-        )
-        rephrased = (r.get("content") or "").strip()
-        if rephrased:
-            kei_content = rephrased
-
-    sched_result = await _execute_schedule_message(
-        content=kei_content,
-        time_str=time_str,
+    ok, sched_result = await schedule_reminder_for_user(
+        time_str,
+        content,
         group_id=event.group_id,
-        at_user=str(event.user_id),
+        user_id=event.user_id,
     )
-    if sched_result.startswith("[schedule_message:"):
+    if not ok:
         await remind_cmd.finish(Message(f"\n{sched_result}"), at_sender=True)
         return
 

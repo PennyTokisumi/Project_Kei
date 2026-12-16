@@ -27,6 +27,7 @@ class ToolContext:
     user_id: int
     is_sensei: bool
     sender_name: str
+    ev_time: int = 0
     bot: Any = None
 
 
@@ -37,6 +38,7 @@ class ToolResult:
     text: str
     direct: bool = True
     memory_summary: str = ""
+    at_user: bool = False          # True 时在自由聊确认/发送时也会先 @ 触发该工具的发言人
     handled: bool = True
 
 
@@ -152,6 +154,126 @@ register_tool(
             "additionalProperties": False,
         },
         handler=_handle_show_help,
+        sensei_only=False,
+    )
+)
+
+
+async def _handle_ask_gemini(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """联络 Antigravity 里的搭档 Gemini（复用 @Kei Gemini 完整协作链路）"""
+    from ..agent import run_gemini_task
+
+    task = str(args.get("task") or "").strip()
+    if not task:
+        return ToolResult(text="老师没有说明具体要问 Gemini 什么事。", direct=False)
+
+    nb_logger.info(f"[tools] ask_gemini: group={ctx.group_id} task={task[:160]}")
+    _, reply = await run_gemini_task(
+        task,
+        group_id=ctx.group_id,
+        sender_name=ctx.sender_name,
+        ev_time=ctx.ev_time,
+        bot=ctx.bot,
+        log_user_msg=False,
+    )
+    return ToolResult(
+        text=reply,
+        direct=True,
+        memory_summary=f"[Gemini回复] {reply[:200]}",
+    )
+
+
+register_tool(
+    ToolSpec(
+        name="ask_gemini",
+        description=(
+            "联络运行在 Antigravity 桌面端里的技术搭档 Gemini（Kei × Gemini 专属频道），"
+            "请 Gemini 协助完成深度分析、资料排查、搜索本机硬盘文件、运行脚本或本机操作。"
+            "仅当老师（Sensei）明确要求你去问 Gemini / 找 Gemini 帮忙 / 让 Gemini 查电脑或做某件事时调用。"
+            "如果老师只是在闲聊中顺口提到 Gemini（如「昨天 Gemini 帮我修了个 bug」），绝对不要调用此工具。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "完整保留老师想交给 Gemini 处理的任务内容、文件名、路径或具体要求。",
+                },
+            },
+            "required": ["task"],
+            "additionalProperties": False,
+        },
+        handler=_handle_ask_gemini,
+        sensei_only=True,
+    )
+)
+
+
+async def _handle_set_reminder(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """设定一次性定时提醒（首次确认与到点提醒均 @ 发言人）"""
+    from ..agent import schedule_reminder_for_user
+
+    time_str = str(args.get("time_str") or "").strip()
+    content = str(args.get("content") or "").strip()
+    if not time_str or not content:
+        return ToolResult(
+            text="缺少提醒时间或提醒内容，请向用户确认具体时间和提醒事项。",
+            direct=False,
+            at_user=True,
+        )
+
+    nb_logger.info(
+        f"[tools] set_reminder: group={ctx.group_id} user={ctx.user_id} "
+        f"time={time_str} content={content[:80]}"
+    )
+    ok, result_text = await schedule_reminder_for_user(
+        time_str,
+        content,
+        group_id=ctx.group_id,
+        user_id=ctx.user_id,
+    )
+    if ok:
+        return ToolResult(
+            text=f"{result_text}（到点后会自动 @ 该用户提醒，请用 Kei 的语气简短确认已记住）",
+            direct=False,
+            at_user=True,
+        )
+    return ToolResult(
+        text=f"定时提醒设定失败：{result_text}（请用 Kei 的语气告知用户需要更明确的时间格式）",
+        direct=False,
+        at_user=True,
+    )
+
+
+register_tool(
+    ToolSpec(
+        name="set_reminder",
+        description=(
+            "为当前发言人设定一个一次性定时提醒，到时间后 Kei 会自动 @ 发言人并提醒。"
+            "当用户明确说「N分钟后提醒我…」「晚上8点叫我…」「明天早上9点半提醒我…」等"
+            "设定一次性提醒时调用。"
+            "如果是每天重复的定时公告/每日提醒，不要调用此工具；"
+            "如果用户没说提醒时间，先追问时间再调用。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "time_str": {
+                    "type": "string",
+                    "description": (
+                        "标准化时间表达式，支持：'N秒后'、'N分钟后'、'N小时后'、"
+                        "'HH:MM'、'晚上8点'、'下午3点半'、'YYYY-MM-DD HH:MM'。"
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": "到点要提醒的具体事项内容（简洁清晰）。",
+                },
+            },
+            "required": ["time_str", "content"],
+            "additionalProperties": False,
+        },
+        handler=_handle_set_reminder,
         sensei_only=False,
     )
 )
