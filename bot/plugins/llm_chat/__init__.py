@@ -28,6 +28,7 @@ from .database import (
 
 from .memory import memory
 from .persona import PERSONA_PROMPT
+from .tools import ToolContext, ToolResult, execute_tool_call, get_openai_tools
 from .utils import (
     extract_text,
     extract_user_name,
@@ -53,7 +54,7 @@ def _is_dup(event: GroupMessageEvent) -> bool:
 
 # ─── 消息缓冲区（P10 自由聊天批量处理）─────────────────
 
-_buffer: dict[int, list[dict]] = {}          # group_id → [{sender_name, msg_text, ev_time}]
+_buffer: dict[int, list[dict]] = {}          # group_id → [{sender_name, user_id, msg_text, ev_time}]
 _buffer_first_ts: dict[int, float] = {}       # 首条消息进入时间
 _buffer_tasks: dict[int, asyncio.Task] = {}
 _buffer_version: dict[int, int] = {}           # 版本号，防竞态
@@ -138,6 +139,22 @@ def _should_flush(gid: int) -> bool:
     return elapsed >= MAX_WAIT
 
 
+async def _maybe_run_tool(result: dict, ctx: ToolContext) -> ToolResult | None:
+    """若模型返回 tool_calls，执行首个合法工具并返回 ToolResult"""
+    tool_calls = result.get("tool_calls") or []
+    if not tool_calls:
+        return None
+    tool_res = await execute_tool_call(tool_calls[0], ctx)
+    if tool_res and tool_res.handled and tool_res.text:
+        fn_name = (tool_calls[0].get("function") or {}).get("name", "?")
+        nb_logger.info(
+            f"[tools] 群 {ctx.group_id} 用户 {ctx.user_id} 触发工具 {fn_name}"
+            f"（{'直出' if tool_res.direct else '回灌'}）"
+        )
+        return tool_res
+    return None
+
+
 async def _flush_buffer(gid: int, bot: Bot, version: int):
     """批量刷新缓冲区，发给 Kei 自行判断
 
@@ -201,10 +218,34 @@ async def _flush_buffer(gid: int, bot: Bot, version: int):
         )
     })
 
+    # 仅当本批消息全部来自 Sensei 时才下发 Sensei 专属工具（防止多人混批注入）
+    all_sensei = all(str(m.get("user_id", "")) == SENSEI_QQ for m in msgs)
+    tools = get_openai_tools(is_sensei=all_sensei)
+
     # LLM 调用
     result = await llm_client.chat(
-        messages=msgs_for_llm, max_tokens=config.llm_chat_max_tokens
+        messages=msgs_for_llm,
+        max_tokens=config.llm_chat_max_tokens,
+        tools=tools or None,
     )
+
+    tool_ctx = ToolContext(
+        group_id=gid,
+        user_id=int(msgs[-1].get("user_id", 0) or 0),
+        is_sensei=all_sensei,
+        sender_name=msgs[-1]["sender_name"],
+        bot=bot,
+    )
+    tool_res = await _maybe_run_tool(result, tool_ctx)
+    if tool_res and tool_res.direct:
+        try:
+            await bot.send_group_msg(group_id=gid, message=Message(tool_res.text))
+            memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
+            memory.mark_spoke(gid)
+        except Exception as e:
+            nb_logger.warning(f"[free_chat] 群 {gid} 发送工具结果失败: {e!r}")
+        return
+
     reply = result.get("content", "").strip()
 
     segments = _split_reply(reply)
@@ -991,9 +1032,27 @@ async def handle_llm_at(event: GroupMessageEvent, bot: Bot):
         )
     })
 
+    is_sensei = str(event.user_id) == SENSEI_QQ
+    tools = get_openai_tools(is_sensei=is_sensei)
+
     result = await llm_client.chat(
-        messages=msgs, max_tokens=config.llm_chat_max_tokens
+        messages=msgs,
+        max_tokens=config.llm_chat_max_tokens,
+        tools=tools or None,
     )
+    tool_ctx = ToolContext(
+        group_id=gid,
+        user_id=event.user_id,
+        is_sensei=is_sensei,
+        sender_name=sender_name,
+        bot=bot,
+    )
+    tool_res = await _maybe_run_tool(result, tool_ctx)
+    if tool_res and tool_res.direct:
+        memory.add_assistant_message(gid, tool_res.memory_summary or tool_res.text)
+        memory.mark_spoke(gid)
+        await llm_at_handler.finish(Message(f"\n{tool_res.text}"), at_sender=True)
+
     reply = (result.get("content") or "").strip()
     segments = _split_reply(reply)
     if not segments:
@@ -1038,6 +1097,7 @@ async def handle_free_chat(event: GroupMessageEvent, bot: Bot):
         _buffer[gid] = []
     _buffer[gid].append({
         "sender_name": sender_name,
+        "user_id": event.user_id,
         "msg_text": msg_text,
         "ev_time": event.time,
     })

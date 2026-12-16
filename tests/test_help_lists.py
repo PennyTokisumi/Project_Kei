@@ -50,7 +50,7 @@ def _commands(text: str) -> set[str]:
 
 @pytest.fixture(scope="module")
 def public_help() -> set[str]:
-    return _commands(_extract_list(ADMIN, "async def handle_help", "await help_cmd.finish"))
+    return _commands(_extract_list(ADMIN, "def get_help_text", "await help_cmd.finish"))
 
 
 @pytest.fixture(scope="module")
@@ -78,8 +78,9 @@ class TestPublicHelp:
 
     def test_remove_notes_admin_permission(self):
         """remove 需要群主/管理员，help 里要写清楚，否则普通人会白试一次"""
-        text = _extract_list(ADMIN, "async def handle_help", "await help_cmd.finish")
+        text = _extract_list(ADMIN, "def get_help_text", "await help_cmd.finish")
         assert text.count("群主/管理员") >= 2
+        assert "get_help_text()" in text
 
 
 class TestSenseiHelp:

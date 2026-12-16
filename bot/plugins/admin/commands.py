@@ -552,9 +552,8 @@ async def handle_hello(event: GroupMessageEvent):
         )
 
 
-@help_cmd.handle()
-async def handle_help(event: GroupMessageEvent):
-    """显示帮助信息"""
+def get_help_text() -> str:
+    """生成公开帮助菜单文本（供 @Kei help 显式指令与自然语言 show_help 工具共用）"""
     lines = [
         "\n先生の頼みなら……仕方ありませんね。\n既然是老师的请求……那就没办法了呢。",
         "",
@@ -576,8 +575,14 @@ async def handle_help(event: GroupMessageEvent):
         "",
         "私は力になれましたか？\n我能帮上忙吗？",
     ]
+    return "\n".join(lines)
+
+
+@help_cmd.handle()
+async def handle_help(event: GroupMessageEvent):
+    """显示帮助信息"""
     await help_cmd.finish(
-        Message("\n".join(lines)),
+        Message(get_help_text()),
         at_sender=True,
     )
 
