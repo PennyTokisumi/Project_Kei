@@ -424,3 +424,163 @@ class TestBatch2Tools:
         assert len(text_calls) == 1
         assert len(forward_calls) == 1
         assert forward_calls[0]["news"][0]["text"] == "第 1/3 页"
+
+
+class TestBatch3Tools:
+    """Batch 3 工具：set_daily_schedule（预制菜/现炒双模式）/ add_monitor / remember_fact"""
+
+    def test_daily_schedule_exact_and_kei_modes(self, monkeypatch):
+        from plugins import agent as agent_mod
+        from plugins.monitor.database import get_setting, init_db
+        from plugins.monitor import scheduler as sched_mod
+
+        init_db()
+        gid = 795185048
+        jobs: list[dict] = []
+
+        class _FakeSched:
+            running = True
+
+            def add_job(self, func, trigger, id=None, args=None, replace_existing=True):
+                jobs.append({"id": id, "args": args, "trigger": trigger})
+
+            def remove_job(self, id):
+                jobs[:] = [j for j in jobs if j["id"] != id]
+
+        monkeypatch.setattr(sched_mod, "scheduler", _FakeSched())
+
+        # 1. 预制菜模式（exact）：原封不动
+        res_exact = asyncio.run(
+            execute_tool_call(
+                {
+                    "function": {
+                        "name": "set_daily_schedule",
+                        "arguments": '{"action": "set", "time_hhmm": "08:00", "content": "早上好，记得抽免费单抽", "style": "exact"}',
+                    }
+                },
+                _ctx(is_sensei=False, user_id=2607971199),
+            )
+        )
+        assert res_exact is not None and res_exact.direct is False
+        assert "原封不动" in res_exact.text
+        assert get_setting(f"daily_msg_{1031343674}") == "0800|早上好，记得抽免费单抽"
+        # _render_daily_message 原封不动返回，不调 LLM
+        assert asyncio.run(agent_mod._render_daily_message("早上好，记得抽免费单抽")) == "早上好，记得抽免费单抽"
+
+        # 2. 现炒现做模式（kei）：存 kei: 前缀，且提示覆盖原先 08:00
+        res_kei = asyncio.run(
+            execute_tool_call(
+                {
+                    "function": {
+                        "name": "set_daily_schedule",
+                        "arguments": '{"action": "set", "time_hhmm": "0800", "content": "打个招呼并提醒大家记得抽免费单抽", "style": "kei"}',
+                    }
+                },
+                _ctx(is_sensei=False, user_id=2607971199),
+            )
+        )
+        assert res_kei is not None
+        assert "覆盖原先 08:00" in res_kei.text
+        assert get_setting(f"daily_msg_{1031343674}") == "0800|kei:打个招呼并提醒大家记得抽免费单抽"
+
+        # 到点渲染时调轻量 LLM（enable_thinking=False）现场生成 Kei 语气
+        from plugins.llm_chat import client as client_mod
+
+        called_thinking = []
+
+        async def _fake_chat(messages, max_tokens=150, enable_thinking=None, **kwargs):
+            called_thinking.append(enable_thinking)
+            return {"content": "早上好各位，别忘了今天的免费单抽哦。"}
+
+        monkeypatch.setattr(client_mod.llm_client, "_api_key", "test-key")
+        monkeypatch.setattr(client_mod.llm_client, "chat", _fake_chat)
+        rendered = asyncio.run(agent_mod._render_daily_message("kei:打个招呼并提醒大家记得抽免费单抽"))
+        assert rendered == "早上好各位，别忘了今天的免费单抽哦。"
+        assert called_thinking == [False]
+
+        # 3. 关闭每日公告
+        res_off = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "set_daily_schedule", "arguments": '{"action": "off"}'}},
+                _ctx(is_sensei=False, user_id=2607971199),
+            )
+        )
+        assert res_off is not None and "已关闭" in res_off.text
+        assert get_setting(f"daily_msg_{1031343674}") == ""
+
+    def test_add_monitor_validates_id_and_reloads(self, monkeypatch):
+        from plugins.admin import commands as admin_cmd_mod
+        from plugins.monitor.database import init_db, list_targets
+
+        init_db()
+        reloaded = []
+
+        async def _fake_reload():
+            reloaded.append(True)
+
+        monkeypatch.setattr(admin_cmd_mod, "reload_targets", _fake_reload)
+        monkeypatch.setattr(admin_cmd_mod, "_SOURCE_FACTORY", {})
+
+        # 非数字 ID 应被拒，不写库
+        res_bad = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "add_monitor", "arguments": '{"platform": "pixiv_illust", "target_id": "abc"}'}},
+                _ctx(is_sensei=False, user_id=123456),
+            )
+        )
+        assert res_bad is not None and "数字" in res_bad.text
+        assert reloaded == []
+
+        # 合法数字 ID 成功写入并热重载
+        res_ok = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "add_monitor", "arguments": '{"platform": "pixiv_illust", "target_id": "38297201"}'}},
+                _ctx(is_sensei=False, user_id=123456),
+            )
+        )
+        assert res_ok is not None and "已添加" in res_ok.text
+        assert len(reloaded) == 1
+        assert any(t["target_id"] == "38297201" for t in list_targets())
+
+    def test_remember_fact_is_sensei_only_and_saves_memory(self):
+        from plugins.llm_chat.database import get_all_memories
+
+        init_llm_db()
+        pub_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=False)}
+        sen_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=True)}
+        assert "remember_fact" not in pub_names
+        assert "remember_fact" in sen_names
+
+        # 非 Sensei 硬拦截
+        assert asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "remember_fact", "arguments": '{"content": "乱写一条"}'}},
+                _ctx(is_sensei=False, user_id=123456),
+            )
+        ) is None
+
+        # Sensei 正常写入长期记忆
+        res = asyncio.run(
+            execute_tool_call(
+                {"function": {"name": "remember_fact", "arguments": '{"content": "老师下周三去出差", "importance": 0.9}'}},
+                _ctx(is_sensei=True),
+            )
+        )
+        assert res is not None and res.direct is False
+        assert any("下周三去出差" in m for m in get_all_memories(limit=50))
+
+    def test_total_registered_tools_count_is_ten(self):
+        """确认 10 个目标工具全部注册就位"""
+        names = {t["function"]["name"] for t in get_openai_tools(is_sensei=True)}
+        assert names == {
+            "show_help",
+            "ask_gemini",
+            "set_reminder",
+            "get_status",
+            "get_balance",
+            "get_llm_usage",
+            "list_monitors",
+            "set_daily_schedule",
+            "add_monitor",
+            "remember_fact",
+        }

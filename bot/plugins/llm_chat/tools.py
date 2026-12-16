@@ -516,3 +516,191 @@ register_tool(
         sensei_only=False,
     )
 )
+
+
+async def _handle_set_daily_schedule(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """设定或关闭本群每日定时公告（公开；支持 exact 预制菜原文 / kei 每天现场组织语气双模式）"""
+    from ..agent import configure_daily_schedule
+
+    action = str(args.get("action") or "set").strip().lower()
+    if action == "off":
+        _, msg = configure_daily_schedule(ctx.group_id, off=True)
+        return ToolResult(text=msg, direct=False)
+
+    time_hhmm = str(args.get("time_hhmm") or "").strip()
+    content = str(args.get("content") or "").strip()
+    style = str(args.get("style") or "kei").strip().lower()
+    if style not in ("exact", "kei"):
+        style = "kei"
+
+    nb_logger.info(
+        f"[tools] set_daily_schedule: group={ctx.group_id} user={ctx.user_id} "
+        f"time={time_hhmm} style={style} content={content[:80]}"
+    )
+    ok, msg = configure_daily_schedule(
+        ctx.group_id,
+        time_hhmm,
+        content,
+        style=style,
+    )
+    if ok:
+        mode_hint = (
+            "请用 Kei 的语气确认，并顺口点明这是「每天到点由你现场用自己的话来说」的模式。"
+            if style == "kei"
+            else "请用 Kei 的语气确认，并顺口点明这是「每天到点按原话一字不差发送」的模式。"
+        )
+        return ToolResult(text=f"{msg}\n{mode_hint}", direct=False)
+    return ToolResult(text=f"每日公告设定失败：{msg}", direct=False)
+
+
+register_tool(
+    ToolSpec(
+        name="set_daily_schedule",
+        description=(
+            "设定或关闭本群的「每天固定时间重复播报/每日公告」（等价于 @Kei daily）。"
+            "仅当用户明确要求「每天」固定时间打招呼、发公告或提醒大家（或要求关闭每日公告）时调用；"
+            "一次性提醒请用 set_reminder，不要用本工具。\n"
+            "必须准确判断 style：\n"
+            "- style='exact'（原封不动直发）：用户用【...】/「...」/引号给出了完整固定文案，"
+            "或明确说「原封不动发 / 照这段发 / 发公告【...】」；此时 content 只填括号/引号内的纯正文（去掉外层【】）。\n"
+            "- style='kei'（每天现场组织语气）：用户口语交代了一个日常打招呼或提醒意图"
+            "（如「之后每天早上八点打个招呼然后提醒大家记得抽免费单抽」），没有要求逐字照搬固定文案；"
+            "此时 content 填这个提醒主题，每天到点会由 Kei 用自己的语气现场发挥。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["set", "off"],
+                    "description": "'set'=设定/更新每日公告；'off'=关闭本群每日公告。",
+                },
+                "time_hhmm": {
+                    "type": "string",
+                    "description": "每天触发的 24 小时制时间，如 '0800' 或 '08:00'（action='off' 时可省略）。",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "style='exact' 时为去掉外层【】后的原话正文；style='kei' 时为要打招呼/提醒的主题。",
+                },
+                "style": {
+                    "type": "string",
+                    "enum": ["exact", "kei"],
+                    "description": "'exact'=到点原封不动发原文；'kei'=到点由 Kei 现场用自己的语气组织。",
+                },
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        handler=_handle_set_daily_schedule,
+        sensei_only=False,
+    )
+)
+
+
+async def _handle_add_monitor(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """添加本群监测目标（公开；必须明确给出数字 UID/房间号）"""
+    from ..admin.commands import add_monitor_target
+
+    platform = str(args.get("platform") or "").strip()
+    target_id = str(args.get("target_id") or "").strip()
+    if not platform or not target_id:
+        return ToolResult(
+            text="缺少平台或数字目标 ID，请让用户提供具体的平台和数字 UID/房间号。",
+            direct=False,
+        )
+
+    nb_logger.info(
+        f"[tools] add_monitor: group={ctx.group_id} user={ctx.user_id} "
+        f"platform={platform} target_id={target_id}"
+    )
+    ok, msg = await add_monitor_target(ctx.group_id, platform, target_id)
+    return ToolResult(text=msg, direct=False)
+
+
+register_tool(
+    ToolSpec(
+        name="add_monitor",
+        description=(
+            "为本群添加一个新的 B站动态 / B站直播 / 斗鱼直播 / Pixiv 画师监测订阅（等价于 @Kei add）。"
+            "严格限制：仅当用户在消息中明确给出了具体的数字 UID 或数字房间号时才调用；"
+            "如果用户只说了主播/画师名字而没给数字 ID，严禁编造数字，直接反问用户要对应的 UID 或房间号。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "enum": ["bilibili_dynamic", "bilibili_live", "douyu_live", "pixiv_illust"],
+                    "description": "监测平台：B站动态/B站直播/斗鱼直播/Pixiv画师作品。",
+                },
+                "target_id": {
+                    "type": "string",
+                    "description": "用户明确给出的纯数字 UID 或房间号（绝不可编造）。",
+                },
+            },
+            "required": ["platform", "target_id"],
+            "additionalProperties": False,
+        },
+        handler=_handle_add_monitor,
+        sensei_only=False,
+    )
+)
+
+
+async def _handle_remember_fact(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """显式写入一条长期记忆（仅 Sensei）"""
+    from . import _maybe_trigger_tidy
+    from .database import save_memory
+
+    content = str(args.get("content") or "").strip()
+    if not content:
+        return ToolResult(text="没有说明要记住的具体内容。", direct=False)
+
+    try:
+        imp = float(args.get("importance", 0.8))
+    except (TypeError, ValueError):
+        imp = 0.8
+    imp = max(0.5, min(1.0, imp))
+
+    nb_logger.info(f"[tools] remember_fact: imp={imp:.1f} content={content[:80]}")
+    save_memory(content, imp)
+    if ctx.bot is not None:
+        try:
+            await _maybe_trigger_tidy(ctx.bot)
+        except Exception:
+            pass
+
+    return ToolResult(
+        text=f"已将「{content}」写入长期记忆（重要度 {imp:.1f}）。请用 Kei 的自然语气简短确认记住了。",
+        direct=False,
+    )
+
+
+register_tool(
+    ToolSpec(
+        name="remember_fact",
+        description=(
+            "显式将一条重要事实写入 Kei 的长期记忆（等价于 @Kei remember，仅 Sensei）。"
+            "仅当老师明确要求你「记住这件事 / 牢牢记住 / 帮我记下来 xxx」时调用；"
+            "平时普通聊天会自动后台提取记忆，绝对不要在日常闲聊中随手调用本工具。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "提炼后的清晰事实陈述（中文，不含客套话）。",
+                },
+                "importance": {
+                    "type": "number",
+                    "description": "重要度 0.5~1.0，默认 0.8；仅当老师强调「非常重要/永远记住/锁定」时才设 1.0。",
+                },
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+        handler=_handle_remember_fact,
+        sensei_only=True,
+    )
+)

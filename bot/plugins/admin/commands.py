@@ -47,56 +47,32 @@ suicide_cmd = on_message(rule=to_me() & startswith("kawaii"), priority=5)
 unknown_cmd = on_message(rule=to_me(), priority=99)
 
 
-@add_cmd.handle()
-async def handle_add(event: GroupMessageEvent):
-    """添加监测目标
-
-    格式: add <platform> <target_id>
-    示例: add bilibili_dynamic 436742
-          add bilibili_live 436742
-          add douyu_live 617916
-    """
-    group_id = event.group_id
-    text = event.get_plaintext().strip()
-
-    parts = text.split()
-    if len(parts) < 3:
-        await add_cmd.finish(
-            Message("格式: add <平台> <目标ID>\n"
-                    "示例: add bilibili_dynamic 436742\n"
-                    "      add bilibili_live 436742\n"
-                    "      add douyu_live 617916\n"
-                    "      add pixiv 38297201   （Pixiv 画师 UID）"),
-            at_sender=True,
-        )
-
-    # 平台别名：用户输入 pixiv 即可，内部存完整 key「pixiv_illust」
-    # （必须带下划线，remove_target 用 rpartition("_") 拆平台名）
-    platform = PLATFORM_ALIASES.get(parts[1].lower(), parts[1].lower())
-    target_id = parts[2].strip()
+async def add_monitor_target(
+    group_id: int,
+    platform_raw: str,
+    target_id_raw: str,
+) -> tuple[bool, str]:
+    """校验并添加本群监测目标、解析显示名并刷新调度器（供 @Kei add 与 add_monitor 工具共用）"""
+    platform = PLATFORM_ALIASES.get(platform_raw.strip().lower(), platform_raw.strip().lower())
+    target_id = str(target_id_raw).strip()
 
     valid_platforms = {"bilibili_dynamic", "bilibili_live", "douyu_live", "pixiv_illust"}
     if platform not in valid_platforms:
-        await add_cmd.finish(
-            Message(f"不支持的平台: {parts[1]}\n"
-                    f"支持: {', '.join(sorted(valid_platforms))}\n"
-                    f"（也可直接用 pixiv 指代 pixiv_illust）"),
-            at_sender=True,
+        return (
+            False,
+            f"不支持的平台: {platform_raw}\n"
+            f"支持: {', '.join(sorted(valid_platforms))}（也可直接用 pixiv 指代 pixiv_illust）",
         )
 
     try:
         target_id_int = int(target_id)
     except ValueError:
-        await add_cmd.finish(
-            Message("目标ID必须是数字"),
-            at_sender=True,
-        )
+        return False, "目标ID必须是数字"
 
     # 先查一次：重复订阅在库层面不可能发生（UNIQUE 会把它退化成 UPDATE），
     # 但提示语要说得准 ——「本来就在订阅里」和「新加成功」是两件事
     existing = find_target(group_id, platform, str(target_id_int))
 
-    # 添加
     rid = add_target(group_id, platform, str(target_id_int), "")
     name_text = (existing or {}).get("target_name") or str(target_id_int)
 
@@ -113,18 +89,39 @@ async def handle_add(event: GroupMessageEvent):
         pass
 
     if existing is None:
-        reply = f"\nSensei，已添加监测目标。[{platform}] {name_text} ({target_id_int})"
+        reply = f"Sensei，已添加监测目标。[{platform}] {name_text} ({target_id_int})"
     elif existing.get("enabled") == 1:
-        reply = (f"\nSensei，[{platform}] {name_text} ({target_id_int}) 本来就在订阅里，"
-                 f"没有重复添加。")
+        reply = f"Sensei，[{platform}] {name_text} ({target_id_int}) 本来就在订阅里，没有重复添加。"
     else:
-        reply = (f"\nSensei，已重新启用之前的订阅。"
-                 f"[{platform}] {name_text} ({target_id_int})")
+        reply = f"Sensei，已重新启用之前的订阅。[{platform}] {name_text} ({target_id_int})"
 
-    await add_cmd.send(Message(reply), at_sender=True)
-
-    # 刷新调度器
     await reload_targets()
+    return True, reply
+
+
+@add_cmd.handle()
+async def handle_add(event: GroupMessageEvent):
+    """添加监测目标
+
+    格式: add <platform> <target_id>
+    示例: add bilibili_dynamic 436742
+          add bilibili_live 436742
+          add douyu_live 617916
+    """
+    text = event.get_plaintext().strip()
+    parts = text.split()
+    if len(parts) < 3:
+        await add_cmd.finish(
+            Message("格式: add <平台> <目标ID>\n"
+                    "示例: add bilibili_dynamic 436742\n"
+                    "      add bilibili_live 436742\n"
+                    "      add douyu_live 617916\n"
+                    "      add pixiv 38297201   （Pixiv 画师 UID）"),
+            at_sender=True,
+        )
+
+    ok, reply = await add_monitor_target(event.group_id, parts[1], parts[2])
+    await add_cmd.finish(Message(f"\n{reply}" if ok else reply), at_sender=True)
 
 
 def get_list_text(group_id: int) -> str:

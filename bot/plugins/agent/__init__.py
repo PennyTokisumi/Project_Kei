@@ -218,15 +218,55 @@ async def _send_scheduled_callback(
 #  每日公告
 # ══════════════════════════════════════════════════════
 
+DAILY_KEI_PREFIX = "kei:"
+
+
+async def _render_daily_message(raw_content: str) -> str:
+    """渲染每日公告正文：带 `kei:` 前缀则由 Kei 现场组织语气，否则原封不动直发"""
+    if not raw_content.startswith(DAILY_KEI_PREFIX):
+        return raw_content
+
+    topic = raw_content[len(DAILY_KEI_PREFIX):].strip()
+    if not topic:
+        return ""
+
+    from plugins.llm_chat.client import llm_client
+
+    if not llm_client.available:
+        return topic
+
+    now = datetime.now(_TZ_CST)
+    weekdays = ("一", "二", "三", "四", "五", "六", "日")
+    date_label = f"{now.strftime('%Y-%m-%d %H:%M')}（星期{weekdays[now.weekday()]}）"
+    r = await llm_client.chat(
+        messages=[{
+            "role": "system",
+            "content": (
+                "你是 Kei（天童ケイ），傲娇但认真可靠的 AI 少女。\n"
+                f"现在是北京时间 {date_label}，到了每天的定时播报时间。\n"
+                f"请用 Kei 平时的自然简体中文语气，把下面这件事现场说给大家听：\n「{topic}」\n\n"
+                "要求：自然灵动、1-3 句即可，不要 Markdown/列表，不要输出时间戳，直接输出要发到群里的话。"
+            ),
+        }],
+        max_tokens=150,
+        enable_thinking=False,
+    )
+    generated = (r.get("content") or "").strip()
+    return generated or topic
+
+
 async def _send_daily_callback(group_id: int, content: str):
-    """APScheduler 回调：发送每日公告"""
+    """APScheduler 回调：发送每日公告（支持原文直发与 kei: 现炒模式）"""
     try:
         bot = get_bot()
     except Exception:
         nb_logger.error(f"[Agent] 每日公告发送失败 group={group_id}: Bot 未就绪")
         return
     try:
-        await bot.send_group_msg(group_id=group_id, message=content)
+        text_to_send = await _render_daily_message(content)
+        if not text_to_send:
+            return
+        await bot.send_group_msg(group_id=group_id, message=text_to_send)
         nb_logger.info(f"[Agent] 每日公告已发送 group={group_id}")
     except Exception as e:
         nb_logger.error(f"[Agent] 每日公告发送失败 group={group_id}: {e}")
@@ -603,33 +643,108 @@ daily_cmd = on_message(
 )
 
 
-@daily_cmd.handle()
-async def handle_daily(event: GroupMessageEvent):
-    """@Kei daily <HHMM> <内容> — 设定每日定时公告；@Kei daily off — 关闭"""
-    from ..monitor.database import set_setting
+def _normalize_hhmm(raw: str) -> tuple[str, int, int] | None:
+    """把 '8:00' / '08:00' / '800' / '0800' 标准化为 ('0800', 8, 0)"""
+    s = (raw or "").strip().replace("：", ":")
+    m = re.match(r"^(\d{1,2}):(\d{2})$", s)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+    elif re.match(r"^\d{3,4}$", s):
+        s4 = s.zfill(4)
+        hour, minute = int(s4[:2]), int(s4[2:])
+    else:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return f"{hour:02d}{minute:02d}", hour, minute
+
+
+def configure_daily_schedule(
+    group_id: int,
+    time_str: str = "",
+    content: str = "",
+    *,
+    style: str = "exact",
+    off: bool = False,
+) -> tuple[bool, str]:
+    """设定或关闭本群每日公告（供 @Kei daily 与 set_daily_schedule 工具共用）
+
+    style:
+      - "exact"：到点原封不动发送 content（预制菜）
+      - "kei"：存为 `kei:{content}`，每天到点由 Kei 现场组织语气（现炒现做）
+    """
+    from ..monitor.database import get_setting, set_setting
     from plugins.monitor.scheduler import scheduler
     from apscheduler.triggers.cron import CronTrigger
 
-    text = event.get_plaintext().strip()
-    if text.lower().startswith("daily"):
-        text = text[5:].strip()
+    key = f"daily_msg_{group_id}"
+    job_id = f"daily_{group_id}"
+    old_val = get_setting(key, "")
 
-    key = f"daily_msg_{event.group_id}"
-    job_id = f"daily_{event.group_id}"
-
-    if not text or text.lower() == "off":
+    if off or (time_str or "").strip().lower() == "off":
         set_setting(key, "")
         try:
             scheduler.remove_job(job_id)
         except Exception:
             pass
-        nb_logger.info(f"[Agent] 每日公告已关闭 group={event.group_id}")
-        await daily_cmd.finish(Message("\n已关闭本群每日公告。"), at_sender=True)
+        nb_logger.info(f"[Agent] 每日公告已关闭 group={group_id}")
+        return True, "已关闭本群每日公告。"
+
+    parsed = _normalize_hhmm(time_str)
+    if parsed is None:
+        return False, "时间格式错误，请用 HHMM 或 HH:MM 格式（如 0800 或 08:00）。"
+    hhmm, hour, minute = parsed
+
+    clean_content = (content or "").strip()
+    if not clean_content:
+        return False, "每日公告内容不能为空。"
+
+    use_kei = (style or "exact").strip().lower() == "kei"
+    stored_content = f"{DAILY_KEI_PREFIX}{clean_content}" if use_kei else clean_content
+    set_setting(key, f"{hhmm}|{stored_content}")
+
+    if not scheduler.running:
+        scheduler.start()
+
+    scheduler.add_job(
+        _send_daily_callback,
+        CronTrigger(hour=hour, minute=minute, timezone=_TZ_CST),
+        id=job_id,
+        args=[group_id, stored_content],
+        replace_existing=True,
+    )
+
+    mode_label = "Kei 现场组织语气" if use_kei else "原封不动直发"
+    overwrite_note = ""
+    if old_val and "|" in old_val:
+        old_t = old_val.split("|", 1)[0]
+        if len(old_t) == 4:
+            overwrite_note = f"（已覆盖原先 {old_t[:2]}:{old_t[2:]} 的每日公告）"
+
+    nb_logger.info(
+        f"[Agent] 每日公告 group={group_id} {hhmm} style={'kei' if use_kei else 'exact'} "
+        f"content={clean_content[:50]}"
+    )
+    return (
+        True,
+        f"已设定每日公告：{hhmm[:2]}:{hhmm[2:]}（{mode_label}）→ 「{clean_content}」{overwrite_note}",
+    )
+
+
+@daily_cmd.handle()
+async def handle_daily(event: GroupMessageEvent):
+    """@Kei daily <HHMM> <内容> — 设定每日定时公告；@Kei daily off — 关闭"""
+    text = event.get_plaintext().strip()
+    if text.lower().startswith("daily"):
+        text = text[5:].strip()
+
+    if not text or text.lower() == "off":
+        _, msg = configure_daily_schedule(event.group_id, off=True)
+        await daily_cmd.finish(Message(f"\n{msg}"), at_sender=True)
         return
 
-    # 解析: HHMM 内容
     parts = text.split(None, 1)
-    if len(parts) < 2 or not re.match(r'^\d{3,4}$', parts[0]):
+    if len(parts) < 2 or not re.match(r"^\d{3,4}$", parts[0]):
         await daily_cmd.finish(
             Message("格式: @Kei daily <时间> <内容>\n"
                     "示例: @Kei daily 0800 早上好\n"
@@ -638,44 +753,8 @@ async def handle_daily(event: GroupMessageEvent):
         )
         return
 
-    time_str = parts[0]
-    content = parts[1].strip()
-
-    # 统一为 4 位 HHMM
-    if len(time_str) == 3:
-        time_str = "0" + time_str
-
-    try:
-        hour = int(time_str[:2])
-        minute = int(time_str[2:])
-    except ValueError:
-        await daily_cmd.finish(Message("时间格式错误，请用 HHMM 格式，如 0800。"), at_sender=True)
-        return
-
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        await daily_cmd.finish(Message("时间范围错误。"), at_sender=True)
-        return
-
-    # 保存设置
-    set_setting(key, f"{time_str}|{content}")
-
-    # 注册/更新 job
-    if not scheduler.running:
-        scheduler.start()
-
-    scheduler.add_job(
-        _send_daily_callback,
-        CronTrigger(hour=hour, minute=minute, timezone=_TZ_CST),
-        id=job_id,
-        args=[event.group_id, content],
-        replace_existing=True,
-    )
-
-    nb_logger.info(f"[Agent] 每日公告 group={event.group_id} {time_str} content={content[:50]}")
-    await daily_cmd.finish(
-        Message(f"\n已设定每日公告：{time_str[:2]}:{time_str[2:]} → 「{content}」"),
-        at_sender=True,
-    )
+    ok, msg = configure_daily_schedule(event.group_id, parts[0], parts[1].strip(), style="exact")
+    await daily_cmd.finish(Message(f"\n{msg}" if ok else msg), at_sender=True)
 
 
 # ══════════════════════════════════════════════════════
@@ -696,7 +775,7 @@ async def _seed_kei_gemini_memory():
 
     save_memory(
         "Gemini 是我在 Antigravity 里的平等技术搭档，擅长深度分析和本机任务处理。"
-        "只有老师使用 @Kei Gemini 指令时，我才会去联系 Gemini 对接或帮忙。",
+        "当老师使用 @Kei Gemini 指令或明确委托我通过工具联系 Gemini 时，我会去联系 Gemini 对接或帮忙。",
         importance=1.0,
     )
     nb_logger.info("[Agent] 已 seed Kei-Gemini 关系记忆")
