@@ -276,7 +276,7 @@ Project_Kei/
 
 ## 版本
 
-当前版本 **v2.10.0**，版本号唯一来源是 `bot/pyproject.toml`。
+当前版本 **v2.10.1**，版本号唯一来源是 `bot/pyproject.toml`。
 
 ```powershell
 # 跑测试

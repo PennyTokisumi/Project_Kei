@@ -2204,3 +2204,9 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
   - 识别 `HTTP 429` 限流与 `HTTP 402` 预充余额不足；Gemini 若因思考吃光 `max_tokens`（`finish_reason="length"` 空正文）且档位高于 `low`，自动降档 `low` 重试一次兜底；
   - 放宽记忆整理（`2048`）与工具二轮回灌（`1024`）输出预算；移除 `persona.py` 中 DeepSeek 硬编码并微调语气词提示。
 - **测试**：新增 `tests/test_gemini_provider.py`，更新 `test_client_thinking.py` / `test_llm_tools.py`；全量 **471 passed, 2 skipped**，完成 `gemini-4-hydrogen` 四档实机压测与 QQ 群联调验收。
+
+## 40. v2.10.1 — 抬高 Gemini 3/4 最小输出预算下限与 `ask_gemini` 转述上限（2026-12-17）
+
+- 修复实机联调发现的问题：带完整人设+记忆的 ~5000 prompt 下，`gemini-4-hydrogen` 在 `low` 档仍可能消耗 `474~512` 思考 token，导致 `run_gemini_task` 转述步（原 `max_tokens=512`）撞 `finish_reason="length"` 空正文并退回原样透传 Gemini 原文。
+- 将 `client.py` 中 Gemini 3/4 非 `none` 档全局最小 `max_tokens` 下限从 `512` 抬高至 `1024`，并将 `agent/__init__.py` 中 `run_gemini_task` 转述前/后预算放宽至 `1024` / `1536`。
+- 全量测试 **471 passed, 2 skipped**，QQ 群实机转述验证通过。
