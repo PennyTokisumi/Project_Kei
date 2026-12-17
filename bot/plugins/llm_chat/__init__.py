@@ -162,7 +162,7 @@ async def _relay_tool_result(
     tool_res: ToolResult,
     *,
     tools: list[dict] | None = None,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
 ) -> str:
     """将非直出型工具结果以标准 role=tool 消息回灌给 LLM，生成 Kei 自然口吻回复"""
     relay_msgs = list(base_msgs)
@@ -427,7 +427,7 @@ async def _auto_tidy_memories(bot: Bot):
 
     result = await llm_client.chat(
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.3, max_tokens=1536, enable_thinking=True,
+        temperature=0.3, max_tokens=2048, enable_thinking=True,
         # 整理是内部杂务，不该跟着聊天的 effort 一起烧钱
         thinking_effort="low",
     )
