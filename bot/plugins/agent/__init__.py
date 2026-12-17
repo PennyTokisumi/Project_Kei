@@ -383,7 +383,7 @@ async def run_gemini_task(
             "直接输出你要对 Gemini 说的话，不要加引号或其他包装。"
         ),
     })
-    result = await llm_client.chat(messages=msgs, max_tokens=200, enable_thinking=False)
+    result = await llm_client.chat(messages=msgs, max_tokens=1024, enable_thinking=False)
     kei_intro = (result.get("content") or task).strip()
 
     # 发给 Antigravity 时保留 Kei 口吻，同时原样附带老师原始任务，防止转述丢参数/路径
@@ -421,7 +421,7 @@ async def run_gemini_task(
             f"【Gemini 的回复】\n{gemini_raw[:3000]}"
         ),
     })
-    result = await llm_client.chat(messages=msgs, max_tokens=512, enable_thinking=False)
+    result = await llm_client.chat(messages=msgs, max_tokens=1536, enable_thinking=False)
     kei_reply = (result.get("content") or gemini_raw[:500]).strip()
 
     if not kei_reply:

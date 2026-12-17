@@ -106,13 +106,13 @@ class TestBuildPayload:
         p_on = c4._build_payload([], 0.7, 512, None, True, "medium")
         assert "thinking" not in p_on
         assert p_on["reasoning_effort"] == "medium"
-        assert p_on["max_tokens"] == 512
+        assert p_on["max_tokens"] == 1024
 
-        # Gemini 4 不支持 none/minimal，关闭思考时发 low，并对极小 max_tokens 抬高到 512 防止被思考吃空
+        # Gemini 4 不支持 none/minimal，关闭思考时发 low，并对极小 max_tokens 抬高到 1024 防止被思考吃空
         p_off = c4._build_payload([], 0.0, 8, None, False, "high")
         assert "thinking" not in p_off
         assert p_off["reasoning_effort"] == "low"
-        assert p_off["max_tokens"] == 512
+        assert p_off["max_tokens"] == 1024
 
         # Gemini 2.5 支持 none 彻底关闭思考，不强制抬高 max_tokens
         c25 = self._client(gemini=True)

@@ -178,10 +178,11 @@ class LLMClient:
             gemini_effort = normalize_gemini_effort(
                 self._model, enable_thinking, effort
             )
-            # Gemini 3/4 即使在 minimal 档也会产出少量思考 token（计入 max_tokens），
-            # 为防止 KEI ON 连通探测（max_tokens=8）或短任务被思考吃光导致空正文，抬高下限。
-            if gemini_effort != "none" and effective_max_tokens < 512:
-                effective_max_tokens = 512
+            # Gemini 3/4 即使在 low 档也会产出 100~600+ 思考 token（计入 max_tokens），
+            # 尤其在带完整人设+记忆的 ~5000 prompt 下容易吃满 512 导致正文为空；
+            # 统一抬高下限到 1024（上限不额外计费），彻底避免短任务与中转润色截断。
+            if gemini_effort != "none" and effective_max_tokens < 1024:
+                effective_max_tokens = 1024
 
         req_messages = normalize_messages_for_gemini(messages) if self._is_gemini else messages
         payload: dict = {
