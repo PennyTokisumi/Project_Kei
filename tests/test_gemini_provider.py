@@ -31,7 +31,8 @@ from plugins.llm_chat.pricing import resolve_gemini_prices_cny, row_cost, total_
 
 class TestGeminiClientFeatures:
     def test_normalize_gemini_effort(self):
-        assert normalize_gemini_effort("gemini-4-hydrogen", False, "high") == "minimal"
+        assert normalize_gemini_effort("gemini-4-hydrogen", False, "high") == "low"
+        assert normalize_gemini_effort("gemini-4-hydrogen", True, "minimal") == "low"
         assert normalize_gemini_effort("gemini-2.5-flash", False, "high") == "none"
         assert normalize_gemini_effort("gemini-4-hydrogen", True, "medium") == "medium"
         assert normalize_gemini_effort("gemini-4-neon", True, "xhigh") == "xhigh"
@@ -103,6 +104,31 @@ class TestGeminiClientFeatures:
         assert res["content"] == ""
         assert "429" in res["error"]
         assert "限流" in res["error"]
+
+    def test_402_payment_required_reports_clear_error(self, monkeypatch):
+        class _FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, **kw):
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(402, text="Payment Required", request=req)
+                raise httpx.HTTPStatusError("402 Payment Required", request=req, response=resp)
+
+        c = LLMClient()
+        c._api_key = "gem-key"
+        c._model = "gemini-4-hydrogen"
+        c._base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        c._is_gemini = True
+        monkeypatch.setattr(client_mod, "new_client", lambda **kw: _FakeClient())
+
+        res = asyncio.run(c.chat([{"role": "user", "content": "hi"}], enable_thinking=False))
+        assert res["content"] == ""
+        assert "402" in res["error"]
+        assert "余额不足" in res["error"]
 
 
 class TestUsagePartitioningAndPricing:

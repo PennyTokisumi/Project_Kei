@@ -52,19 +52,25 @@ def normalize_gemini_effort(
 ) -> str:
     """把思考开关与等级折算成 Gemini OpenAI 兼容层接受的 reasoning_effort
 
-    官方约定（ai.google.dev/gemini-api/docs/openai）：
+    实测与官方文档约定：
     - Gemini 2.5 支持 `"none"` 彻底关闭思考；
-    - Gemini 3 / Gemini 4 不允许 `"none"`（会 400），关闭思考时退到最低档 `"minimal"`；
-    - 开启思考时支持 `"minimal"` / `"low"` / `"medium"` / `"high"`（Gemini 4 还支持 `"xhigh"`）。
+    - Gemini 4（如 gemini-4-hydrogen / neon / carbon）不支持 `"none"` 与 `"minimal"`
+      （会返回 400 INVALID_ARGUMENT），最低档为 `"low"`，支持 `"low"` / `"medium"` / `"high"` / `"xhigh"`；
+    - Gemini 3.x 默认以 `"low"` 为关闭思考时的安全最低档，确保全系不 400。
     """
     low_model = (model or "").strip().lower()
+    is_g25 = low_model.startswith("gemini-2.5")
+    is_g4 = low_model.startswith("gemini-4")
+
     if not enable_thinking:
-        return "none" if low_model.startswith("gemini-2.5") else "minimal"
+        return "none" if is_g25 else "low"
 
     mapped = _GEMINI_EFFORT_MAP.get((str(value or "").strip().lower()), "low")
     if mapped == "none":
-        return "none" if low_model.startswith("gemini-2.5") else "minimal"
-    if mapped == "xhigh" and not low_model.startswith("gemini-4"):
+        return "none" if is_g25 else "low"
+    if mapped == "minimal" and is_g4:
+        return "low"
+    if mapped == "xhigh" and not is_g4:
         return "high"
     return mapped
 
@@ -204,8 +210,11 @@ class LLMClient:
                 except Exception:
                     pass
             if status == 429:
-                err_msg = f"HTTP 429 触发接口限流（RPM/RPD 或配额不足）" + (f" | 响应: {body}" if body else "")
+                err_msg = "HTTP 429 触发接口限流（RPM/RPD 或配额不足）" + (f" | 响应: {body}" if body else "")
                 nb_logger.warning(f"LLM API 触发限流 [{self._model}]: {err_msg}")
+            elif status == 402:
+                err_msg = "HTTP 402 预充值余额不足（Payment Required）" + (f" | 响应: {body}" if body else "")
+                nb_logger.error(f"LLM API 余额耗尽 [{self._model}]: {err_msg}")
             else:
                 err_msg = f"{e}" + (f" | 响应: {body}" if body else "")
                 nb_logger.error(f"LLM API 请求失败 [{self._model}]: {err_msg}")

@@ -322,7 +322,10 @@ class TestBatch2Tools:
 
     def test_get_balance_and_llm_usage_are_sensei_only(self, monkeypatch):
         from types import SimpleNamespace
+        from config import config as _cfg
         from plugins.monitor import balance as bal_mod
+
+        monkeypatch.setattr(_cfg, "llm_provider", "deepseek")
 
         pub_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=False)}
         sen_names = {t["function"]["name"] for t in get_openai_tools(is_sensei=True)}
