@@ -40,6 +40,28 @@ def _beijing_day_utc_bounds(
     )
 
 
+def _beijing_month_utc_bounds(
+    now_cst: datetime | None = None,
+) -> tuple[str, str]:
+    """返回北京当前自然月对应的 UTC 半开区间，供月度用量/估算账单使用"""
+    if now_cst is None:
+        now_cst = _beijing_now()
+    elif now_cst.tzinfo is None:
+        now_cst = now_cst.replace(tzinfo=_BEIJING_TZ)
+    else:
+        now_cst = now_cst.astimezone(_BEIJING_TZ)
+
+    month_start = now_cst.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if month_start.month == 12:
+        next_month = month_start.replace(year=month_start.year + 1, month=1)
+    else:
+        next_month = month_start.replace(month=month_start.month + 1)
+    return (
+        month_start.astimezone(timezone.utc).strftime(_SQL_DATETIME_FORMAT),
+        next_month.astimezone(timezone.utc).strftime(_SQL_DATETIME_FORMAT),
+    )
+
+
 def _ensure_token_usage_cache_columns(conn):
     """幂等迁移：给旧库的 llm_token_usage 补上缓存命中相关列
 
@@ -338,89 +360,88 @@ def log_token_usage(model: str, prompt_tokens: int, completion_tokens: int,
     conn.commit()
 
 
-def get_usage_today() -> dict:
-    """查询今日 token 用量汇总"""
+def _usage_where_clause(
+    bounds: tuple[str, str] | None = None,
+    model_prefix: str | None = None,
+) -> tuple[str, tuple]:
+    """构造 llm_token_usage 查询的 WHERE 子句与参数（支持按时间区间 + 模型前缀过滤）"""
+    clauses: list[str] = []
+    args: list = []
+    if bounds is not None:
+        clauses.append("created_at >= ? AND created_at < ?")
+        args.extend(bounds)
+    prefix = (model_prefix or "").strip().lower()
+    if prefix:
+        clauses.append("LOWER(model) LIKE ?")
+        args.append(f"{prefix}%")
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, tuple(args)
+
+
+def _query_usage_summary(
+    bounds: tuple[str, str] | None = None,
+    model_prefix: str | None = None,
+) -> dict:
     conn = _get_conn()
-    start_utc, end_utc = _beijing_day_utc_bounds()
+    where, args = _usage_where_clause(bounds, model_prefix)
     row = conn.execute(
         "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
         "COALESCE(SUM(completion_tokens),0) AS c, "
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
         "COALESCE(SUM(cache_miss_tokens),0) AS cm, "
         "COUNT(*) AS n "
-        "FROM llm_token_usage WHERE created_at >= ? AND created_at < ?",
-        (start_utc, end_utc),
+        f"FROM llm_token_usage{where}",
+        args,
     ).fetchone()
     return {"prompt": row["p"], "completion": row["c"],
             "cache_hit": row["ch"], "cache_miss": row["cm"],
             "calls": row["n"]}
 
 
-def get_usage_yesterday() -> dict:
-    """查询昨日 token 用量"""
-    conn = _get_conn()
-    start_utc, end_utc = _beijing_day_utc_bounds(1)
-    row = conn.execute(
-        "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
-        "COALESCE(SUM(completion_tokens),0) AS c, "
-        "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
-        "COALESCE(SUM(cache_miss_tokens),0) AS cm, "
-        "COUNT(*) AS n "
-        "FROM llm_token_usage WHERE created_at >= ? AND created_at < ?",
-        (start_utc, end_utc),
-    ).fetchone()
-    return {"prompt": row["p"], "completion": row["c"],
-            "cache_hit": row["ch"], "cache_miss": row["cm"],
-            "calls": row["n"]}
+def get_usage_today(model_prefix: str | None = None) -> dict:
+    """查询今日 token 用量汇总（可选按 model_prefix 如 'deepseek' / 'gemini' 过滤）"""
+    return _query_usage_summary(_beijing_day_utc_bounds(0), model_prefix)
 
 
-def get_usage_total() -> dict:
-    """查询累计 token 用量"""
-    conn = _get_conn()
-    row = conn.execute(
-        "SELECT COALESCE(SUM(prompt_tokens),0) AS p, "
-        "COALESCE(SUM(completion_tokens),0) AS c, "
-        "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
-        "COALESCE(SUM(cache_miss_tokens),0) AS cm, "
-        "COUNT(*) AS n "
-        "FROM llm_token_usage"
-    ).fetchone()
-    return {"prompt": row["p"], "completion": row["c"],
-            "cache_hit": row["ch"], "cache_miss": row["cm"],
-            "calls": row["n"]}
+def get_usage_yesterday(model_prefix: str | None = None) -> dict:
+    """查询昨日 token 用量（可选按 model_prefix 过滤）"""
+    return _query_usage_summary(_beijing_day_utc_bounds(1), model_prefix)
 
 
-def get_usage_rows(period: str = "today") -> list:
+def get_usage_month(model_prefix: str | None = None) -> dict:
+    """查询本月（北京时间自然月）token 用量（可选按 model_prefix 过滤）"""
+    return _query_usage_summary(_beijing_month_utc_bounds(), model_prefix)
+
+
+def get_usage_total(model_prefix: str | None = None) -> dict:
+    """查询累计 token 用量（可选按 model_prefix 过滤）"""
+    return _query_usage_summary(None, model_prefix)
+
+
+def get_usage_rows(period: str = "today", model_prefix: str | None = None) -> list:
     """返回指定周期的**原始用量行**，供逐条计价使用
 
-    为什么不能只查聚合值：DeepSeek 高峰/低谷单价差 2 倍，
-    而「今日/昨日/累计」是跨时段的合计，必须拿到每条的 `created_at`
-    才能分别判断峰谷。`created_at` 由 SQLite 的 `CURRENT_TIMESTAMP`
-    写入，是 **UTC**；日期筛选按北京时间自然日换算成 UTC 半开区间。
+    为什么不能只查聚合值：DeepSeek 高峰/低谷单价差 2 倍，且不同模型单价不同，
+    而「今日/昨日/本月/累计」是跨时段/跨模型的合计，必须拿到每条的 `model` 与
+    `created_at` 才能逐条精确计价。`created_at` 由 SQLite 的 `CURRENT_TIMESTAMP`
+    写入，是 **UTC**；日期筛选按北京时间自然日/月换算成 UTC 半开区间。
 
-    period: "today" / "yesterday" / "total"
+    period: "today" / "yesterday" / "month" / "total"
+    model_prefix: 可选模型前缀过滤，如 "deepseek" / "gemini"
     """
     conn = _get_conn()
-    cols = ("prompt_tokens, completion_tokens, "
+    cols = ("model, prompt_tokens, completion_tokens, "
             "cache_hit_tokens, cache_miss_tokens, created_at")
     if period == "today":
-        start_utc, end_utc = _beijing_day_utc_bounds()
-        sql = (
-            f"SELECT {cols} FROM llm_token_usage "
-            "WHERE created_at >= ? AND created_at < ?"
-        )
-        args = (start_utc, end_utc)
+        bounds = _beijing_day_utc_bounds(0)
     elif period == "yesterday":
-        start_utc, end_utc = _beijing_day_utc_bounds(1)
-        sql = (
-            f"SELECT {cols} FROM llm_token_usage "
-            "WHERE created_at >= ? AND created_at < ?"
-        )
-        args = (start_utc, end_utc)
+        bounds = _beijing_day_utc_bounds(1)
+    elif period == "month":
+        bounds = _beijing_month_utc_bounds()
     else:
-        sql = f"SELECT {cols} FROM llm_token_usage"
-        args = ()
-    return conn.execute(sql, args).fetchall()
+        bounds = None
+    where, args = _usage_where_clause(bounds, model_prefix)
+    return conn.execute(f"SELECT {cols} FROM llm_token_usage{where}", args).fetchall()
 
 
 # ─── 短期记忆持久化 ──────────────────────────────────

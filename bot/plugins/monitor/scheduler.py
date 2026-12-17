@@ -345,7 +345,7 @@ def _balance_current_interval() -> int:
 async def _balance_tick():
     """60 秒心跳：够了才真去打 /user/balance"""
     global _balance_last_poll
-    if not config.balance_alert_enabled:
+    if not config.balance_alert_enabled or config.is_gemini:
         return
 
     now = _time_module.time()
@@ -381,7 +381,10 @@ async def _balance_tick():
 
 
 def _register_balance_job():
-    """把余额心跳注册到共享调度器上"""
+    """把余额心跳注册到共享调度器上（仅 DeepSeek 供应商生效）"""
+    if config.is_gemini:
+        nb_logger.info("当前 LLM 供应商为 Gemini，跳过 DeepSeek 余额轮询注册")
+        return
     if not config.balance_alert_enabled:
         nb_logger.info("余额播报已关闭（BALANCE_ALERT_ENABLED=false），不注册轮询")
         return
@@ -465,7 +468,7 @@ async def start():
             f"抖动 {jitter_for(source)}s 首轮 {first_run:%H:%M:%S}"
         )
 
-    if targets or config.balance_alert_enabled:
+    if targets or (config.balance_alert_enabled and not config.is_gemini):
         scheduler.start()
         nb_logger.info(f"调度器已启动，共 {len(targets)} 个监测目标")
     else:

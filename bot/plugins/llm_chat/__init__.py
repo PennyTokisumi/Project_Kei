@@ -649,33 +649,110 @@ def _cache_rate_text(stat: dict) -> str:
     return f"缓存命中 {hit} / {total}（{hit / total * 100:.0f}%）"
 
 
+def _usage_cost_label(amount: float) -> str:
+    """按当前供应商与计费层级格式化费用文案"""
+    from .pricing import format_cost
+
+    if config.is_gemini and config.gemini_free_tier:
+        return "免费层 ¥0"
+    return format_cost(amount)
+
+
 def get_llm_usage_summary() -> str:
-    """汇总今日 / 昨日 / 累计 LLM Token 用量与估算费用（供 @Kei LLM 与 get_llm_usage 工具共用）"""
+    """汇总当前激活供应商（DeepSeek / Gemini）的今日 / 昨日 / 累计 Token 用量与估算费用
+
+    供 @Kei LLM 与 get_llm_usage 工具共用；按 `config.llm_usage_model_prefix` 自动分流，
+    切换 LLM_PROVIDER 时用量与费用自动跟随，不会混入另一供应商的历史记录。
+    """
     from .database import get_usage_rows, get_usage_yesterday, get_usage_total
-    from .pricing import format_cost, total_cost
+    from .pricing import total_cost
 
-    today = get_usage_today()
-    yesterday = get_usage_yesterday()
-    total = get_usage_total()
+    prefix = config.llm_usage_model_prefix
+    today = get_usage_today(prefix)
+    yesterday = get_usage_yesterday(prefix)
+    total = get_usage_total(prefix)
 
-    # 成本按**每条记录**的时间分别计价：DeepSeek 高峰/低谷单价差 2 倍，
-    # 而缓存命中的输入价又只有未命中的 1/50，聚合值乘单一单价会错得离谱。
-    cost_today = total_cost(get_usage_rows("today"))
-    cost_yesterday = total_cost(get_usage_rows("yesterday"))
-    cost_total = total_cost(get_usage_rows("total"))
+    # 成本按**每条记录**的模型与时间分别计价：DeepSeek 高峰/低谷单价差 2 倍，
+    # Gemini 无峰谷折扣且按模型表/覆盖价估算。
+    cost_today = total_cost(get_usage_rows("today", model_prefix=prefix))
+    cost_yesterday = total_cost(get_usage_rows("yesterday", model_prefix=prefix))
+    cost_total = total_cost(get_usage_rows("total", model_prefix=prefix))
 
     return (
+        f"当前引擎: {config.llm_provider_label} ({config.llm_model})\n"
         f"  [今日] 调用 {today['calls']} 次"
         f" | {today['prompt'] + today['completion']:,} tokens"
-        f" | {format_cost(cost_today)}\n"
+        f" | {_usage_cost_label(cost_today)}\n"
         f"    {_cache_rate_text(today)}\n"
         f"  [昨日] 调用 {yesterday['calls']} 次"
         f" | {yesterday['prompt'] + yesterday['completion']:,} tokens"
-        f" | {format_cost(cost_yesterday)}\n"
+        f" | {_usage_cost_label(cost_yesterday)}\n"
         f"  [累计] 调用 {total['calls']} 次"
         f" | {total['prompt'] + total['completion']:,} tokens"
-        f" | {format_cost(cost_total)}"
+        f" | {_usage_cost_label(cost_total)}"
     )
+
+
+def get_gemini_billing_summary() -> str:
+    """生成 Gemini 供应商的账务 / 本月估算费用与配额说明（供 @Kei balance 与 get_balance 共用）
+
+    Google Gemini Developer API 为免费配额或 Google Cloud 月结后付费模式，
+    官方未提供类似 DeepSeek 的预充值余额接口；此处基于本地记录的 Gemini
+    调用明细估算今日 / 本月 / 累计费用，并给出实时账单与限额入口。
+    """
+    from .database import get_usage_month, get_usage_rows, get_usage_total
+    from .pricing import format_cost, resolve_gemini_prices_cny, total_cost
+
+    today = get_usage_today("gemini")
+    month = get_usage_month("gemini")
+    total = get_usage_total("gemini")
+
+    cost_today = total_cost(get_usage_rows("today", model_prefix="gemini"))
+    cost_month = total_cost(get_usage_rows("month", model_prefix="gemini"))
+    cost_total = total_cost(get_usage_rows("total", model_prefix="gemini"))
+
+    if config.gemini_free_tier:
+        tier_line = "计费层级: 免费层（Free Tier，无额外费用）"
+        price_line = None
+        month_cost_text = "免费层 ¥0"
+        today_cost_text = "免费层 ¥0"
+        total_cost_text = "免费层 ¥0"
+    else:
+        tier_line = "计费层级: 付费按量（Pay-as-you-go，Google Cloud 月结）"
+        p_cny, h_cny, c_cny = resolve_gemini_prices_cny(config.gemini_model)
+        price_line = (
+            f"参考单价: 输入 ¥{p_cny:.2f} / 缓存 ¥{h_cny:.3f} / "
+            f"输出 ¥{c_cny:.2f}（每百万 tokens，按汇率 7.1 估算）"
+        )
+        today_cost_text = format_cost(cost_today)
+        month_cost_text = format_cost(cost_month)
+        total_cost_text = format_cost(cost_total)
+        if config.gemini_monthly_budget > 0:
+            pct = cost_month / config.gemini_monthly_budget * 100
+            month_cost_text += f"（参考月预算 ¥{config.gemini_monthly_budget:.2f}，已用 {pct:.1f}%）"
+
+    lines = [
+        f"当前引擎: Gemini ({config.gemini_model})",
+        tier_line,
+    ]
+    if price_line:
+        lines.append(price_line)
+    lines.extend([
+        "",
+        f"  [今日] 调用 {today['calls']} 次"
+        f" | {today['prompt'] + today['completion']:,} tokens"
+        f" | {today_cost_text}",
+        f"  [本月] 调用 {month['calls']} 次"
+        f" | {month['prompt'] + month['completion']:,} tokens"
+        f" | {month_cost_text}",
+        f"  [累计] 调用 {total['calls']} 次"
+        f" | {total['prompt'] + total['completion']:,} tokens"
+        f" | {total_cost_text}",
+        "",
+        "说明: Gemini API 为配额/月结模式，官方无预充值余额接口；"
+        "精确账单与 RPM/RPD 限额请查看 Google AI Studio (aistudio.google.com/rate-limit) 或 Google Cloud Billing。",
+    ])
+    return "\n".join(lines)
 
 
 @llm_usage_cmd.handle()

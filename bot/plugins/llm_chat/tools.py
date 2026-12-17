@@ -311,8 +311,22 @@ register_tool(
 
 
 async def _handle_get_balance(args: dict[str, Any], ctx: ToolContext) -> ToolResult:  # noqa: ARG001
-    """实时查询 DeepSeek 账户余额（仅 Sensei，回灌由 Kei 自然汇报）"""
+    """查询当前 LLM 供应商余额或账务估算（DeepSeek 查实时余额 / Gemini 查月度估算，仅 Sensei）"""
     from config import config
+
+    if config.is_gemini:
+        from . import get_gemini_billing_summary
+
+        summary = get_gemini_billing_summary()
+        return ToolResult(
+            text=(
+                f"{summary}\n"
+                "请用 Kei 的自然语气向老师汇报当前 Gemini API 的计费层级、今日/本月估算费用与配额查询提示，"
+                "务必保留准确数字，并说明 Gemini 为月结/配额制没有预充值余额。"
+            ),
+            direct=False,
+        )
+
     from ..monitor.balance import fetch_balance
 
     snap = await fetch_balance()
@@ -337,8 +351,9 @@ register_tool(
     ToolSpec(
         name="get_balance",
         description=(
-            "实时查询 DeepSeek API 账户余额、充值与赠送额度及预警阈值（等价于 @Kei balance，仅 Sensei）。"
-            "仅当老师明确询问 DeepSeek 余额、还剩多少钱、有没有欠费时调用。"
+            "查询当前 LLM 供应商的账户余额、账单/预算与计费状态（DeepSeek 查实时余额，Gemini 查本月估算账务；"
+            "等价于 @Kei balance，仅 Sensei）。"
+            "仅当老师明确询问 API 余额、账单、还剩多少钱、本月花了多少或有没有欠费时调用。"
         ),
         parameters={
             "type": "object",

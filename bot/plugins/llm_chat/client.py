@@ -22,8 +22,20 @@ _EFFORT_MAP = {
 }
 
 
+_GEMINI_EFFORT_MAP = {
+    "none": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "high",
+    "ultra": "high",
+}
+
+
 def normalize_effort(value: Optional[str]) -> str:
-    """把各种推理等级写法折算成服务端认识的 low / high / max
+    """把各种推理等级写法折算成 DeepSeek 服务端认识的 low / high / max
 
     官方映射：minimal→low、low→low、medium→high、high→high、xhigh→high、
     max→max、ultra→max。无法识别时退回 low（**不是** high —— 默认别给她最贵的档）。
@@ -33,15 +45,43 @@ def normalize_effort(value: Optional[str]) -> str:
     return _EFFORT_MAP.get(str(value).strip().lower(), "low")
 
 
+def normalize_gemini_effort(
+    model: str,
+    enable_thinking: bool,
+    value: Optional[str],
+) -> str:
+    """把思考开关与等级折算成 Gemini OpenAI 兼容层接受的 reasoning_effort
+
+    官方约定（ai.google.dev/gemini-api/docs/openai）：
+    - Gemini 2.5 支持 `"none"` 彻底关闭思考；
+    - Gemini 3 / Gemini 4 不允许 `"none"`（会 400），关闭思考时退到最低档 `"minimal"`；
+    - 开启思考时支持 `"minimal"` / `"low"` / `"medium"` / `"high"`（Gemini 4 还支持 `"xhigh"`）。
+    """
+    low_model = (model or "").strip().lower()
+    if not enable_thinking:
+        return "none" if low_model.startswith("gemini-2.5") else "minimal"
+
+    mapped = _GEMINI_EFFORT_MAP.get((str(value or "").strip().lower()), "low")
+    if mapped == "none":
+        return "none" if low_model.startswith("gemini-2.5") else "minimal"
+    if mapped == "xhigh" and not low_model.startswith("gemini-4"):
+        return "high"
+    return mapped
+
+
 class LLMClient:
     """多供应商 LLM API 封装"""
 
     def __init__(self):
+        self.reload_from_config()
+
+    def reload_from_config(self):
+        """从 config 同步当前激活供应商连接参数"""
         self._api_key: Optional[str] = config.llm_api_key or None
         self._model: str = config.llm_model
         self._base_url: str = config.llm_base_url
         self._is_gemini: bool = config.is_gemini
-        self._proxy: Optional[str] = config.llm_proxy if self._is_gemini else None
+        self._proxy: Optional[str] = (config.llm_proxy or None) if self._is_gemini else None
 
     @property
     def available(self) -> bool:
@@ -80,19 +120,30 @@ class LLMClient:
         """组装请求体（单独抽出来是为了能脱离网络单测）
 
         thinking 的开关方式：
-        - 开：只发 `reasoning_effort`。服务端**默认就是开启**，所以不必再发
-          `{"thinking": {"type": "enabled"}}`（发了也无害）
-        - 关：发 `thinking: disabled`
-        Gemini 不认这些字段，直接跳过。
+        - DeepSeek：开时发 `reasoning_effort`（low/high/max），关时发 `thinking: disabled`；
+        - Gemini OpenAI 兼容层：统一走 `reasoning_effort`（不发 DeepSeek 专用的 `thinking` 字段）；
+          关闭时 Gemini 2.5 发 `none`，Gemini 3/4 发 `minimal`。
         """
+        effective_max_tokens = max_tokens
+        if self._is_gemini:
+            gemini_effort = normalize_gemini_effort(
+                self._model, enable_thinking, effort
+            )
+            # Gemini 3/4 即使在 minimal 档也会产出少量思考 token（计入 max_tokens），
+            # 为防止 KEI ON 连通探测（max_tokens=8）或短任务被思考吃光导致空正文，抬高下限。
+            if gemini_effort != "none" and effective_max_tokens < 512:
+                effective_max_tokens = 512
+
         payload: dict = {
             "model": self._model,
             "messages": messages,
             "temperature": temperature,
             "stream": False,
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
         }
-        if not self._is_gemini:
+        if self._is_gemini:
+            payload["reasoning_effort"] = gemini_effort
+        else:
             if enable_thinking:
                 payload["reasoning_effort"] = effort
             else:
@@ -116,18 +167,16 @@ class LLMClient:
 
         `enable_thinking` / `thinking_effort` 传 None 时取 config 里的全局设置
         （`LLM_ENABLE_THINKING` / `LLM_THINKING_EFFORT`），所以对话主路径不必逐处传参。
-        两者仅 DeepSeek 生效，Gemini 静默跳过。
 
-        ⚠️ 开启 thinking 后 `temperature` 会被服务端忽略（官方明确不支持），
-        而且思考 token 计入 `max_tokens`，额度太小会导致 content 为空。
+        ⚠️ 开启 thinking 后 DeepSeek 会忽略 `temperature`，且 DeepSeek / Gemini 的
+        思考 token 均计入 `max_tokens`，额度太小会导致 content 为空。
         """
         if temperature is None:
             temperature = config.chat_temperature
         if enable_thinking is None:
             enable_thinking = config.llm_enable_thinking
-        effort = normalize_effort(
-            thinking_effort if thinking_effort is not None else config.llm_thinking_effort
-        )
+        raw_effort = thinking_effort if thinking_effort is not None else config.llm_thinking_effort
+        effort = raw_effort if self._is_gemini else normalize_effort(raw_effort)
         if not self.available:
             return {"content": "", "error": "API Key 未配置", "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
 
@@ -146,6 +195,21 @@ class LLMClient:
                 )
                 resp.raise_for_status()
                 data = resp.json()
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code if e.response is not None else 0
+            body = ""
+            if e.response is not None:
+                try:
+                    body = e.response.text[:500]
+                except Exception:
+                    pass
+            if status == 429:
+                err_msg = f"HTTP 429 触发接口限流（RPM/RPD 或配额不足）" + (f" | 响应: {body}" if body else "")
+                nb_logger.warning(f"LLM API 触发限流 [{self._model}]: {err_msg}")
+            else:
+                err_msg = f"{e}" + (f" | 响应: {body}" if body else "")
+                nb_logger.error(f"LLM API 请求失败 [{self._model}]: {err_msg}")
+            return {"content": "", "error": err_msg, "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
         except httpx.HTTPError as e:
             err_msg = str(e)
             if hasattr(e, "response") and e.response is not None:
@@ -167,10 +231,22 @@ class LLMClient:
 
         prompt_tokens = usage.get("prompt_tokens", 0)
         completion_tokens = usage.get("completion_tokens", 0)
-        # DeepSeek 前缀缓存的命中 / 未命中 token 数；
-        # Gemini 等供应商的 usage 没有这两个字段，按 0 处理
-        cache_hit_tokens = usage.get("prompt_cache_hit_tokens") or 0
-        cache_miss_tokens = usage.get("prompt_cache_miss_tokens") or 0
+        # DeepSeek 前缀缓存：顶层 prompt_cache_hit_tokens / prompt_cache_miss_tokens；
+        # Gemini OpenAI 兼容层隐式缓存：prompt_tokens_details.cached_tokens。
+        raw_hit = usage.get("prompt_cache_hit_tokens")
+        raw_miss = usage.get("prompt_cache_miss_tokens")
+        if raw_hit is None and raw_miss is None:
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+            if cached is not None:
+                cache_hit_tokens = int(cached or 0)
+                cache_miss_tokens = max(0, int(prompt_tokens or 0) - cache_hit_tokens)
+            else:
+                cache_hit_tokens = 0
+                cache_miss_tokens = 0
+        else:
+            cache_hit_tokens = int(raw_hit or 0)
+            cache_miss_tokens = int(raw_miss or 0)
 
         # 思考内容走独立的 reasoning_content 字段（不计入 content）。
         # 区分两种「有思考但正文为空」：

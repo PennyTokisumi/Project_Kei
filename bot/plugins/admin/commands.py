@@ -469,6 +469,7 @@ def get_status_text(group_id: int) -> str:
         "\nSensei，以下是监测系统状态。",
         "",
         f"系统内核: v{VERSION}",
+        f"对话引擎: {config.llm_provider_label} ({config.llm_model})",
         f"监测目标: {len(all_targets)} 个",
         f"本群目标: {len(group_targets)} 个",
         f"运行时长: {uptime}",
@@ -489,13 +490,26 @@ async def handle_status(event: GroupMessageEvent):
 
 @balance_cmd.handle()
 async def handle_balance(event: GroupMessageEvent):
-    """查看 DeepSeek 账户余额（仅 Sensei）
+    """查看当前 LLM 供应商的余额 / 账务估算（仅 Sensei）
 
-    这里**直接打官方接口**，不读本地快照 —— 刚充完钱懒得等下一次轮询时用。
+    - DeepSeek：**直接打官方接口**，不读本地快照 —— 刚充完钱懒得等下一次轮询时用。
+    - Gemini：无官方余额接口，自动切换为本地 Gemini 月度账务与用量估算。
     """
     if str(event.user_id) != SENSEI_QQ:
         await balance_cmd.finish(
             Message("\n这个只有老师能看。"),
+            at_sender=True,
+        )
+
+    if config.is_gemini:
+        from ..llm_chat import get_gemini_billing_summary
+
+        summary = get_gemini_billing_summary()
+        await balance_cmd.finish(
+            Message(
+                "\nSensei，以下是当前 Gemini API 账务与用量估算。\n\n"
+                f"{summary}"
+            ),
             at_sender=True,
         )
 

@@ -99,11 +99,28 @@ class TestBuildPayload:
         assert p["tools"] == tools
         assert p["tool_choice"] == "none"
 
-    def test_gemini_gets_neither_thinking_field(self):
-        """Gemini 的 OpenAI 兼容层不认这些字段"""
-        p = self._client(gemini=True)._build_payload([], 0.7, 512, None, True, "high")
-        assert "thinking" not in p
-        assert "reasoning_effort" not in p
+    def test_gemini_uses_reasoning_effort_never_deepseek_thinking(self):
+        """Gemini OpenAI 兼容层走 reasoning_effort，不发 DeepSeek 专用的 thinking 字段"""
+        c4 = self._client(gemini=True)
+        c4._model = "gemini-4-hydrogen"
+        p_on = c4._build_payload([], 0.7, 512, None, True, "medium")
+        assert "thinking" not in p_on
+        assert p_on["reasoning_effort"] == "medium"
+        assert p_on["max_tokens"] == 512
+
+        # Gemini 4 关闭思考时发 minimal，并对极小 max_tokens 抬高到 512 防止被思考吃空
+        p_off = c4._build_payload([], 0.0, 8, None, False, "high")
+        assert "thinking" not in p_off
+        assert p_off["reasoning_effort"] == "minimal"
+        assert p_off["max_tokens"] == 512
+
+        # Gemini 2.5 支持 none 彻底关闭思考，不强制抬高 max_tokens
+        c25 = self._client(gemini=True)
+        c25._model = "gemini-2.5-flash"
+        p25_off = c25._build_payload([], 0.0, 8, None, False, "low")
+        assert "thinking" not in p25_off
+        assert p25_off["reasoning_effort"] == "none"
+        assert p25_off["max_tokens"] == 8
 
     def test_model_name_in_payload(self):
         p = self._client()._build_payload([], 0.7, 512, None, False, "low")

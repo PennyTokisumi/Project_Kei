@@ -43,7 +43,22 @@ class Config(BaseSettings):
     # 注意别换成 `deepseek-v4-pro`：它不支持视觉，识图会直接失效，价格也是 4.4 倍。
     deepseek_model: str = Field(default="deepseek-flash", description="DeepSeek 模型名")
     gemini_api_key: str = Field(default="", description="Gemini API Key")
-    gemini_model: str = Field(default="gemini-2.5-flash", description="Gemini 模型名")
+    gemini_model: str = Field(default="gemini-4-hydrogen", description="Gemini 模型名")
+    gemini_free_tier: bool = Field(
+        default=False, description="Gemini 是否使用免费层（true 时费用展示为免费层 ¥0）"
+    )
+    gemini_monthly_budget: float = Field(
+        default=0.0, description="Gemini 付费层月度参考预算（元，0 表示不设参考预算）"
+    )
+    gemini_price_prompt: float = Field(
+        default=0.0, description="Gemini 输入价覆盖（元/百万 tokens，0 表示按内置模型价目表自动匹配）"
+    )
+    gemini_price_cache_hit: float = Field(
+        default=0.0, description="Gemini 缓存命中输入价覆盖（元/百万 tokens，0 表示按内置模型价目表自动匹配）"
+    )
+    gemini_price_completion: float = Field(
+        default=0.0, description="Gemini 输出价覆盖（元/百万 tokens，0 表示按内置模型价目表自动匹配）"
+    )
     llm_proxy: str = Field(default="", description="LLM API 代理地址，如 http://127.0.0.1:7890")
 
     # 对话温度（默认 0.7）
@@ -149,22 +164,30 @@ class Config(BaseSettings):
     )
 
     @property
+    def is_gemini(self) -> bool:
+        return (self.llm_provider or "").strip().lower() == "gemini"
+
+    @property
     def llm_api_key(self) -> str:
-        return self.gemini_api_key if self.llm_provider == "gemini" else self.deepseek_api_key
+        return self.gemini_api_key if self.is_gemini else self.deepseek_api_key
 
     @property
     def llm_model(self) -> str:
-        return self.gemini_model if self.llm_provider == "gemini" else self.deepseek_model
+        return self.gemini_model if self.is_gemini else self.deepseek_model
 
     @property
     def llm_base_url(self) -> str:
-        if self.llm_provider == "gemini":
+        if self.is_gemini:
             return "https://generativelanguage.googleapis.com/v1beta/openai"
         return "https://api.deepseek.com"
 
     @property
-    def is_gemini(self) -> bool:
-        return self.llm_provider == "gemini"
+    def llm_provider_label(self) -> str:
+        return "Gemini" if self.is_gemini else "DeepSeek"
+
+    @property
+    def llm_usage_model_prefix(self) -> str:
+        return "gemini" if self.is_gemini else "deepseek"
 
     @property
     def balance_alert_groups(self) -> list[int]:
