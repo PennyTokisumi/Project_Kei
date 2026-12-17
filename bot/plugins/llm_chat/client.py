@@ -237,7 +237,7 @@ class LLMClient:
 
         start = time.monotonic()
         try:
-            async with new_client(proxy=self._proxy, timeout=30) as client:
+            async with new_client(proxy=self._proxy, timeout=45) as client:
                 resp = await client.post(
                     f"{self._base_url}/chat/completions",
                     headers=self._headers(),
@@ -320,8 +320,26 @@ class LLMClient:
             nb_logger.info(f"LLM 思考内容 {len(reasoning)} 字符（不计入 content）")
 
         should_retry_no_thinking = False
-        if reasoning and not content.strip() and not tool_calls:
-            if finish_reason == "length":
+        should_retry_gemini_low = False
+        effective_gemini_effort = (
+            payload.get("reasoning_effort") if self._is_gemini else None
+        )
+        if (reasoning or thinking_tokens > 0) and not content.strip() and not tool_calls:
+            if self._is_gemini and finish_reason == "length":
+                if effective_gemini_effort not in (None, "none", "low"):
+                    should_retry_gemini_low = True
+                    nb_logger.warning(
+                        f"LLM 只输出了思考、正文为空（Gemini 思考 {thinking_tokens} tokens 吃光了 "
+                        f"max_tokens={payload['max_tokens']}，effort={effective_gemini_effort}），"
+                        f"自动降档到 low 重试一次"
+                    )
+                else:
+                    nb_logger.warning(
+                        f"LLM 只输出了思考、正文为空（Gemini 思考 {thinking_tokens} tokens 吃光了 "
+                        f"max_tokens={payload['max_tokens']}，effort={effective_gemini_effort}）。"
+                        f"请调大 max_tokens"
+                    )
+            elif finish_reason == "length":
                 nb_logger.warning(
                     f"LLM 只输出了思考、正文为空：思考 {len(reasoning)} 字符吃光了 "
                     f"max_tokens={max_tokens}（finish_reason=length）。"
@@ -337,8 +355,8 @@ class LLMClient:
                 )
             else:
                 nb_logger.warning(
-                    f"LLM 只输出了思考、正文为空（思考 {len(reasoning)} 字符，"
-                    f"completion={completion_tokens}/{max_tokens}，"
+                    f"LLM 只输出了思考、正文为空（思考 {len(reasoning)} 字符 / "
+                    f"{thinking_tokens} tokens，completion={completion_tokens}/{max_tokens}，"
                     f"finish_reason={finish_reason or 'unknown'}）"
                 )
 
@@ -367,6 +385,17 @@ class LLMClient:
                 tools=tools,
                 enable_thinking=False,
                 thinking_effort=thinking_effort,
+                tool_choice=tool_choice,
+            )
+
+        if should_retry_gemini_low:
+            return await self.chat(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                enable_thinking=True,
+                thinking_effort="low",
                 tool_choice=tool_choice,
             )
 

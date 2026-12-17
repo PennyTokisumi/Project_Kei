@@ -196,6 +196,86 @@ class TestGeminiClientFeatures:
         assert res["usage"]["completion_tokens"] == 450
         assert recorded == [("gemini-4-hydrogen", 2000, 450, 0, 0)]
 
+    def test_gemini_retries_once_at_low_when_thinking_exhausts_max_tokens(self, monkeypatch):
+        """Gemini 在 medium/high 下思考吃光 max_tokens 吐空正文时，自动降档 low 重试一次，且 low 仍空不死循环"""
+        sent: list[dict] = []
+        recorded: list[tuple] = []
+        responses = [
+            {
+                "choices": [{"finish_reason": "length", "message": {"content": ""}}],
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 0, "total_tokens": 5048},
+            },
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": "降档后成功回复"}}],
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 20, "total_tokens": 3220},
+            },
+        ]
+
+        class _FakeResp:
+            def __init__(self, data):
+                self._data = data
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._data
+
+        class _FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                sent.append(json)
+                return _FakeResp(responses[len(sent) - 1])
+
+        c = LLMClient()
+        c._api_key = "gem-key"
+        c._model = "gemini-4-hydrogen"
+        c._base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        c._is_gemini = True
+        monkeypatch.setattr(client_mod, "new_client", lambda **kw: _FakeClient())
+        monkeypatch.setattr(c, "_record_usage", lambda *a: recorded.append(a))
+
+        res = asyncio.run(
+            c.chat(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=2048,
+                enable_thinking=True,
+                thinking_effort="medium",
+            )
+        )
+        assert len(sent) == 2
+        assert sent[0]["reasoning_effort"] == "medium"
+        assert sent[1]["reasoning_effort"] == "low"
+        assert res["content"] == "降档后成功回复"
+        assert recorded == [
+            ("gemini-4-hydrogen", 3000, 2048, 0, 0),
+            ("gemini-4-hydrogen", 3000, 220, 0, 0),
+        ]
+
+        # 若已是 low 且仍 length 空正文，不再死循环
+        sent.clear()
+        responses[:] = [
+            {
+                "choices": [{"finish_reason": "length", "message": {"content": ""}}],
+                "usage": {"prompt_tokens": 3000, "completion_tokens": 0, "total_tokens": 5048},
+            }
+        ]
+        res2 = asyncio.run(
+            c.chat(
+                [{"role": "user", "content": "hi"}],
+                max_tokens=2048,
+                enable_thinking=True,
+                thinking_effort="low",
+            )
+        )
+        assert len(sent) == 1
+        assert res2["content"] == ""
+
 
 class TestUsagePartitioningAndPricing:
     def test_beijing_month_bounds_december_rollover(self):

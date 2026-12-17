@@ -427,7 +427,7 @@ async def _auto_tidy_memories(bot: Bot):
 
     result = await llm_client.chat(
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.3, max_tokens=1024, enable_thinking=True,
+        temperature=0.3, max_tokens=1536, enable_thinking=True,
         # 整理是内部杂务，不该跟着聊天的 effort 一起烧钱
         thinking_effort="low",
     )
@@ -1379,7 +1379,8 @@ async def _learn_voice(bot: Bot):
 
     result = await llm_client.chat(
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.4, max_tokens=512, enable_thinking=True,
+        temperature=0.4, max_tokens=1024, enable_thinking=True,
+        thinking_effort="low",
     )
     reply = result.get("content", "").strip()
     if not reply:
@@ -1458,7 +1459,8 @@ async def _learn_from_voice(bot: Bot):
 
     result = await llm_client.chat(
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.4, max_tokens=512, enable_thinking=True,
+        temperature=0.4, max_tokens=1024, enable_thinking=True,
+        thinking_effort="low",
     )
     reply = result.get("content", "").strip()
     if not reply:
