@@ -2189,3 +2189,18 @@ DeepSeek。用户希望改成真正的 Gemini，并让对话在 Antigravity 中�
   - 拆分 `_llm_enabled_rule` 专供不带 `@` 的 `free_chat`，修复自由聊下以 `kei` / `Kei` / `llm` / `gemini` / `help` 等英文指令前缀开头被静默丢弃的问题（`@Kei` 入口仍保留 `_llm_on_rule` 显式指令硬闸门）；
   - 修复 `memory._insert_sorted()` 在定长 `deque(maxlen=20)` 满容时乱序调用 `dq.insert()` 抛 `IndexError: deque already at its maximum size` 导致 `_flush_buffer` 崩溃吞消息的问题，并补齐 `add_message` 对 `ev_time <= 0` 的兜底时间。
 - **测试**：新增 `tests/test_llm_tools.py` 及多组回归用例；全量 **459 passed, 2 skipped**，4 插件真 `nonebot.init()` 加载与实机联调通过。
+
+## 39. v2.10.0 — DeepSeek / Gemini API 双供应商自动切换 + Gemini 4 深度适配（2026-12-17）
+
+- **双供应商无缝切换**（`config.py`、`llm_chat/database.py`、`llm_chat/pricing.py`、`llm_chat/__init__.py`、`admin/commands.py`、`llm_chat/tools.py`、`monitor/scheduler.py`）：
+  - 保留原有 DeepSeek 接口、峰谷计价与余额播报 100% 不变；
+  - 新增 `GEMINI_FREE_TIER`、`GEMINI_MONTHLY_BUDGET`、`GEMINI_PRICE_*` 可选覆盖项与主流 Gemini 模型内置参考价目表（默认 `gemini-4-hydrogen`，无 DeepSeek 峰谷半价）；
+  - `llm_token_usage` 查询支持按 `model_prefix`（`deepseek` / `gemini`）分流统计今日/昨日/本月/累计，互不串账；
+  - 切到 `LLM_PROVIDER=gemini` 时，`@Kei LLM` / `get_llm_usage` 自动只查 Gemini 用量、`@Kei balance` / `get_balance` 自动切换为 Gemini 本地月度账务与限额说明、`@Kei status` 新增展示当前 `对话引擎`、调度器自动跳过 DeepSeek 余额轮询；切回 `deepseek` 后全部自动恢复。
+- **Gemini 4 OpenAI 兼容层实机深度适配**（`llm_chat/client.py`、`llm_chat/__init__.py`、`llm_chat/persona.py`）：
+  - 新增 `normalize_messages_for_gemini()`，合并开头连续 `role="system"` 块并将时间分隔符与末尾指令转为 `role="user"`（纯 system 请求转为 user），彻底修复 Gemini OpenAI 兼容层覆盖前序 `PERSONA_PROMPT` 与长期记忆的问题；
+  - 按 Gemini 4 实测约束适配 `reasoning_effort`（Gemini 4 最低档为 `low`，Gemini 2.5 关闭发 `none`），短任务自动抬高下限 `max_tokens >= 512`；
+  - 兼容读取 `prompt_tokens_details.cached_tokens`，并按 `total_tokens - prompt_tokens - completion_tokens` 补齐隐含思考 token 至计费输出与日志（`completion=可见+think=思考`）；
+  - 识别 `HTTP 429` 限流与 `HTTP 402` 预充余额不足；Gemini 若因思考吃光 `max_tokens`（`finish_reason="length"` 空正文）且档位高于 `low`，自动降档 `low` 重试一次兜底；
+  - 放宽记忆整理（`2048`）与工具二轮回灌（`1024`）输出预算；移除 `persona.py` 中 DeepSeek 硬编码并微调语气词提示。
+- **测试**：新增 `tests/test_gemini_provider.py`，更新 `test_client_thinking.py` / `test_llm_tools.py`；全量 **471 passed, 2 skipped**，完成 `gemini-4-hydrogen` 四档实机压测与 QQ 群联调验收。

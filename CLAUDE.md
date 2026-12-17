@@ -712,8 +712,8 @@ cd bot
 
 ## 当前状态
 
-- **版本**：v2.9.0
-- **测试**：459 passed（2 skipped）
+- **版本**：v2.10.0
+- **测试**：471 passed（2 skipped）
 - **SnowLuma**：2.0.3（`2.0.3-node` / protocol v11），Node v24.17.0
 - **长期记忆**：32 条（锁定 9 / 可整理 23）
 - **运行中群**：2 个（`Schale Secret Cafe`、`【FGO】Changing Seasons`）
