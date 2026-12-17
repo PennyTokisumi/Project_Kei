@@ -130,6 +130,72 @@ class TestGeminiClientFeatures:
         assert "402" in res["error"]
         assert "余额不足" in res["error"]
 
+    def test_normalize_messages_for_gemini_merges_leading_systems_and_preserves_timeline(self):
+        from plugins.llm_chat.client import normalize_messages_for_gemini
+
+        msgs = [
+            {"role": "system", "content": "PERSONA"},
+            {"role": "system", "content": "LONG_TERM_MEM"},
+            {"role": "system", "content": "ENV_TIME"},
+            {"role": "system", "content": "── 12-17 20:00 ──"},
+            {"role": "user", "content": "老师: 你好"},
+            {"role": "assistant", "content": "哼，找我什么事"},
+            {"role": "system", "content": "【指令】请自行决定是否回复"},
+        ]
+        out = normalize_messages_for_gemini(msgs)
+        # 仅保留开头 1 条合并后的 system，避免 Gemini 覆盖掉人设和记忆
+        assert sum(1 for m in out if m["role"] == "system") == 1
+        assert out[0] == {"role": "system", "content": "PERSONA\n\nLONG_TERM_MEM\n\nENV_TIME"}
+        assert out[1] == {"role": "user", "content": "── 12-17 20:00 ──"}
+        assert out[2] == {"role": "user", "content": "老师: 你好"}
+        assert out[3] == {"role": "assistant", "content": "哼，找我什么事"}
+        assert out[4] == {"role": "user", "content": "【指令】请自行决定是否回复"}
+
+        # 纯 system 请求（如每日现炒公告）转为单条 user，避免 Gemini 报 contents 为空 400
+        only_sys = normalize_messages_for_gemini([{"role": "system", "content": "每日早安播报"}])
+        assert only_sys == [{"role": "user", "content": "每日早安播报"}]
+
+    def test_gemini_includes_hidden_thinking_tokens_in_billed_completion(self, monkeypatch):
+        recorded: list[tuple] = []
+
+        class _FakeResp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "哼，辛苦了"}}],
+                    "usage": {
+                        "prompt_tokens": 2000,
+                        "completion_tokens": 50,
+                        "total_tokens": 2450,  # 含 400 个思考 token
+                    },
+                }
+
+        class _FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, *a, **kw):
+                return _FakeResp()
+
+        c = LLMClient()
+        c._api_key = "gem-key"
+        c._model = "gemini-4-hydrogen"
+        c._base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        c._is_gemini = True
+        monkeypatch.setattr(client_mod, "new_client", lambda **kw: _FakeClient())
+        monkeypatch.setattr(c, "_record_usage", lambda *a: recorded.append(a))
+
+        res = asyncio.run(c.chat([{"role": "user", "content": "hi"}], enable_thinking=True))
+        assert res["usage"]["visible_completion_tokens"] == 50
+        assert res["usage"]["thinking_tokens"] == 400
+        assert res["usage"]["completion_tokens"] == 450
+        assert recorded == [("gemini-4-hydrogen", 2000, 450, 0, 0)]
+
 
 class TestUsagePartitioningAndPricing:
     def test_beijing_month_bounds_december_rollover(self):

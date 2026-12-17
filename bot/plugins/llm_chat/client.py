@@ -75,6 +75,49 @@ def normalize_gemini_effort(
     return mapped
 
 
+def normalize_messages_for_gemini(messages: list[dict]) -> list[dict]:
+    """规整发往 Gemini OpenAI 兼容层的 messages 数组
+
+    Gemini OpenAI 兼容层只保留**最后一条** `role="system"` 作为 `system_instruction`，
+    此前所有 `role="system"`（包括 PERSONA_PROMPT 与长期记忆）会被静默丢弃！
+    同时如果整个请求只有 system 消息没有 user 消息（如每日现炒公告），Gemini 会报 400。
+
+    规整策略（仅 Gemini 生效，不改动 DeepSeek）：
+    1. 将开头的连续 system 块（persona → 长期记忆 → 群环境，不含时间分隔符 `── `）
+       按原顺序合并为唯一一条 `role="system"`，既保留完整人设与记忆，又维持隐式前缀缓存；
+    2. 对话体内部的时间分隔符 `── ... ──` 与末尾的 `【指令】...` 等后续 system 消息，
+       转为 `role="user"` 保留在原时间线位置，避免覆盖顶部的 `system_instruction`；
+    3. 若整个列表没有对话体（纯 system 请求），合并后以 `role="user"` 发送，防止 400。
+    """
+    sys_parts: list[str] = []
+    body: list[dict] = []
+    in_body = False
+
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if not in_body and role == "system" and isinstance(content, str):
+            if content.lstrip().startswith("── "):
+                in_body = True
+                body.append({"role": "user", "content": content})
+            else:
+                if content.strip():
+                    sys_parts.append(content)
+            continue
+
+        in_body = True
+        if role == "system":
+            body.append({"role": "user", "content": content})
+        else:
+            body.append(msg)
+
+    if sys_parts and not body:
+        return [{"role": "user", "content": "\n\n".join(sys_parts)}]
+    if sys_parts:
+        return [{"role": "system", "content": "\n\n".join(sys_parts)}] + body
+    return body
+
+
 class LLMClient:
     """多供应商 LLM API 封装"""
 
@@ -140,9 +183,10 @@ class LLMClient:
             if gemini_effort != "none" and effective_max_tokens < 512:
                 effective_max_tokens = 512
 
+        req_messages = normalize_messages_for_gemini(messages) if self._is_gemini else messages
         payload: dict = {
             "model": self._model,
-            "messages": messages,
+            "messages": req_messages,
             "temperature": temperature,
             "stream": False,
             "max_tokens": effective_max_tokens,
@@ -238,8 +282,15 @@ class LLMClient:
         finish_reason = choice.get("finish_reason") or ""
         usage = data.get("usage", {})
 
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or 0)
+        # Gemini OpenAI 兼容层的 completion_tokens 只含可见正文，思考 token 仅计入 total_tokens，
+        # 但官方计费按输出价收取思考 token；并入 billed_completion_tokens 保证用量与账单真实准确。
+        thinking_tokens = 0
+        if self._is_gemini and total_tokens > prompt_tokens + completion_tokens:
+            thinking_tokens = total_tokens - prompt_tokens - completion_tokens
+        billed_completion_tokens = completion_tokens + thinking_tokens
         # DeepSeek 前缀缓存：顶层 prompt_cache_hit_tokens / prompt_cache_miss_tokens；
         # Gemini OpenAI 兼容层隐式缓存：prompt_tokens_details.cached_tokens。
         raw_hit = usage.get("prompt_cache_hit_tokens")
@@ -291,15 +342,20 @@ class LLMClient:
                     f"finish_reason={finish_reason or 'unknown'}）"
                 )
 
+        comp_log = (
+            f"{completion_tokens}+think={thinking_tokens}"
+            if thinking_tokens > 0
+            else str(completion_tokens)
+        )
         nb_logger.info(
             f"LLM 请求完成 [{self._model}] "
-            f"prompt={prompt_tokens} completion={completion_tokens} "
+            f"prompt={prompt_tokens} completion={comp_log} "
             f"cache={cache_hit_tokens}/{cache_miss_tokens} "
             f"finish={finish_reason or '-'} 耗时={elapsed:.1f}s"
         )
 
         self._record_usage(
-            self._model, prompt_tokens, completion_tokens,
+            self._model, prompt_tokens, billed_completion_tokens,
             cache_hit_tokens, cache_miss_tokens,
         )
 
@@ -321,7 +377,9 @@ class LLMClient:
             "finish_reason": finish_reason,
             "usage": {
                 "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
+                "completion_tokens": billed_completion_tokens,
+                "visible_completion_tokens": completion_tokens,
+                "thinking_tokens": thinking_tokens,
                 "prompt_cache_hit_tokens": cache_hit_tokens,
                 "prompt_cache_miss_tokens": cache_miss_tokens,
             },
